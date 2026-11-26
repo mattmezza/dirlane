@@ -46,7 +46,19 @@ mkdir "$tmp/bundle"
 tar -xzf "$tmp/$asset-install.tar.gz" --no-same-owner -C "$tmp/bundle"
 [ "$("$tmp/bundle/dirlane" --version)" = "dirlane ${tag#v}" ] ||
     fail "The downloaded executable failed its $tag version check."
+
+folder_handler=
+if command -v xdg-mime >/dev/null 2>&1; then
+    folder_handler=$(xdg-mime query default inode/directory 2>/dev/null || :)
+fi
 DIRLANE_DATADIR="$data" DIRLANE_EXEC="$bin/dirlane" sh "$tmp/bundle/tools/install-data.sh" "$tmp/bundle"
 mv -fT "$tmp/bundle/dirlane" "$bin/dirlane"
-if command -v update-desktop-database >/dev/null 2>&1; then update-desktop-database "$data/applications"; fi
+if [ -n "$folder_handler" ] && command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$data/applications"
+    # A user-level cache can take precedence over an implicit system-level default.
+    current_handler=$(xdg-mime query default inode/directory 2>/dev/null || :)
+    if [ "$current_handler" = io.github.mattmezza.dirlane.desktop ] && [ "$folder_handler" != "$current_handler" ]; then
+        xdg-mime default "$folder_handler" inode/directory
+    fi
+fi
 printf 'Installed Dirlane %s in %s\n' "$tag" "$bin"

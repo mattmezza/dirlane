@@ -277,10 +277,7 @@ static void read_favorites(App *a, GKeyFile *state)
         gsize n = 0;
         GKeyFile *ini = a->config.ini;
         char **labels = g_key_file_get_keys(ini, "favorites", &n, NULL);
-        if (!labels) {
-            model_favorite(a, a->config.home, "Home");
-            model_favorite(a, TRASH, "Trash");
-        }
+        if (!labels) model_favorite(a, a->config.home, "Home");
         for (gsize i = 0; labels && i < n; ++i) {
             char *path = g_key_file_get_string(ini, "favorites", labels[i], NULL);
             model_favorite(a, path, labels[i]);
@@ -288,6 +285,7 @@ static void read_favorites(App *a, GKeyFile *state)
         }
         g_strfreev(labels);
     }
+    model_favorite(a, TRASH, NULL);
     a->dirty = TRUE;
 }
 
@@ -414,13 +412,14 @@ static int favorite_index(App *a, const char *path)
     return -1;
 }
 
-static void change_favorite(App *a, const char *input, const char *label, gboolean remove,
-                            const char *relative_to, gboolean after)
+static gboolean change_favorite(App *a, const char *input, const char *label, gboolean remove,
+                                const char *relative_to, gboolean after)
 {
-    char *path = absolute(input, a->location);
-    char *target = g_strdup(relative_to);
-    char *name = g_strdup(label);
-    if (!path) goto done;
+    g_autofree char *path = absolute(input, a->location);
+    if (!path) return TRUE;
+    if (remove && !strcmp(path, TRASH)) return FALSE;
+    g_autofree char *target = g_strdup(relative_to);
+    g_autofree char *name = g_strdup(label);
     int fd = a->config.remember_favorites ? lock_state(a) : -1;
     GKeyFile *state = fd >= 0 ? state_file(a) : NULL;
     if (state) read_favorites(a, state);
@@ -450,10 +449,7 @@ static void change_favorite(App *a, const char *input, const char *label, gboole
         save_state(a, state, fd);
     }
     a->dirty = TRUE;
-done:
-    g_free(path);
-    g_free(target);
-    g_free(name);
+    return TRUE;
 }
 
 void state_favorite(App *a, const char *path, const char *label)
@@ -461,9 +457,9 @@ void state_favorite(App *a, const char *path, const char *label)
     change_favorite(a, path, label, FALSE, NULL, FALSE);
 }
 
-void state_remove_favorite(App *a, const char *path)
+gboolean state_remove_favorite(App *a, const char *path)
 {
-    change_favorite(a, path, NULL, TRUE, NULL, FALSE);
+    return change_favorite(a, path, NULL, TRUE, NULL, FALSE);
 }
 
 void state_reorder_favorite(App *a, const char *path, const char *target, gboolean after)

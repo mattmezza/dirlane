@@ -163,11 +163,17 @@ void app_submit(App *app)
         end_field(app);
         app_accept(app);
         return;
-    } else if (field == BULK_EDIT && app->bulk && app->bulk_edit >= 0) {
-        Rename *row = app->bulk->pdata[app->bulk_edit];
-        g_free(row->name);
-        row->name = g_strdup(app->edit);
-        bulk_validate(app);
+    } else if (field == BULK_EDIT && app->bulk) {
+        if (app->bulk_rule != BULK_NO_RULE) {
+            bulk_set_rule(&app->bulk_rules, app->bulk_rule, app->edit);
+        } else if (app->bulk_edit >= 0) {
+            guint index = app->bulk_edit;
+            end_field(app);
+            bulk_rebuild(app, FALSE);
+            Rename *row = app->bulk->pdata[index];
+            if (strcmp(row->name, app->edit)) bulk_set_name(app, index, app->edit);
+            return;
+        }
     }
     end_field(app);
 }
@@ -179,12 +185,14 @@ void app_escape(App *app)
         return;
     }
     if (app->field != NORMAL) {
+        gboolean bulk_editing = app->field == BULK_EDIT;
         if (app->field == SEARCH) {
             g_clear_pointer(&app->query, g_free);
             model_filter(app);
         }
         end_create(app, TRUE);
         end_field(app);
+        if (bulk_editing) bulk_rebuild(app, FALSE);
     } else if (app->bulk) {
         g_clear_pointer(&app->bulk, g_ptr_array_unref);
         app->dirty = TRUE;
@@ -616,7 +624,7 @@ void app_toggle_auto_inspector(App *app)
     app->auto_inspector = !app->auto_inspector;
     app->inspector_override = -1;
     state_write(app, SAVE_AUTO_INSPECTOR, NAME);
-    app->dirty = TRUE;
+    model_notice(app, "Automatic inspector %s", app->auto_inspector ? "on" : "off");
 }
 
 void app_set_zoom(App *app, int zoom)

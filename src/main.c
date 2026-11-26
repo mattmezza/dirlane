@@ -92,6 +92,7 @@ static const char commands[]=
     "action ACTION | favorite DIRECTORY [LABEL] | unfavorite DIRECTORY | favorites\n"
     "mkdir NAME | rename NEW_NAME [FILE] | restore | cancel\n"
     "bulk plan | bulk configure PREFIX SUFFIX START DIGITS RANDOM before|after|both|neither\n"
+    "                          [keep-name|replace-name]\n"
     "bulk edit INDEX NEW_NAME | bulk apply\n"
     "copy-to FOLDER | move-to FOLDER | extract-to FOLDER | resolve skip|replace|keep-both";
 
@@ -149,16 +150,24 @@ static char *bulk_command(App *app,int argc,const char *const *argv,gboolean *ok
             g_string_append_c(json,']');
             return g_string_free(json,FALSE);
         }
-        if (app->bulk && !strcmp(argv[0],"configure")&&argc==7) {
+        if (app->bulk && !strcmp(argv[0],"configure")&&(argc==7||argc==8)) {
             int start_at,digits,random;
             gboolean before=!strcmp(argv[6],"before")||!strcmp(argv[6],"both");
             gboolean after=!strcmp(argv[6],"after")||!strcmp(argv[6],"both");
+            gboolean keep_name=argc==7||!strcmp(argv[7],"keep-name");
             if (parse_int(argv[3],0,99999999,&start_at)&&parse_int(argv[4],0,12,&digits)&&
-                parse_int(argv[5],0,24,&random)&&(before||after||!strcmp(argv[6],"neither"))) {
-                g_strlcpy(app->bulk_prefix,argv[1],sizeof app->bulk_prefix);
-                g_strlcpy(app->bulk_suffix,argv[2],sizeof app->bulk_suffix);
-                app->bulk_start=start_at;app->bulk_digits=digits;app->bulk_random=random;
-                app->bulk_before=before;app->bulk_after=after;
+                parse_int(argv[5],0,24,&random)&&(before||after||!strcmp(argv[6],"neither"))&&
+                (keep_name||!strcmp(argv[7],"replace-name"))) {
+                if (app->field==BULK_EDIT) app_submit(app);
+                BulkRules *rules=&app->bulk_rules;
+                bulk_set_rule(rules,BULK_PREFIX,argv[1]);
+                bulk_set_rule(rules,BULK_SUFFIX,argv[2]);
+                rules->start=start_at; rules->digits=digits; rules->random=random;
+                rules->before=before; rules->after=after; rules->keep_name=keep_name;
+                for (guint i=0;i<app->bulk->len;++i) {
+                    Rename *row=app->bulk->pdata[i];
+                    g_clear_pointer(&row->custom,g_free);
+                }
                 bulk_rebuild(app,FALSE);
                 return NULL;
             }
@@ -166,10 +175,8 @@ static char *bulk_command(App *app,int argc,const char *const *argv,gboolean *ok
         if (app->bulk && !strcmp(argv[0],"edit")&&argc==3) {
             int index;
             if (parse_int(argv[1],1,app->bulk->len,&index)) {
-                Rename *row=app->bulk->pdata[index-1];
-                g_free(row->name);row->name=g_strdup(argv[2]);
-                bulk_validate(app);
-                app->dirty=TRUE;
+                if (app->field==BULK_EDIT) app_submit(app);
+                bulk_set_name(app,index-1,argv[2]);
                 return NULL;
             }
         }
@@ -265,12 +272,10 @@ char *command(App *app,int argc,const char *const *argv,gboolean *success)
         state_favorite(app,argv[1],argc==3?argv[2]:NULL);return NULL;
     }
     if (!strcmp(verb,"unfavorite")&&argc==2) {
-        char *path=absolute(argv[1],app->location);
-        for (guint i=0;path&&i<app->favorites->len;++i) {
-            Place *p=app->favorites->pdata[i];
-            if (!strcmp(path,p->path)) {model_forget_favorite(app,i);break;}
+        if (!state_remove_favorite(app,argv[1])) {
+            *success=FALSE;
+            return g_strdup("Trash stays in Favorites.");
         }
-        g_free(path);
         return NULL;
     }
     if (!strcmp(verb,"search")&&argc==2) {

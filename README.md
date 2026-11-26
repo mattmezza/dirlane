@@ -12,7 +12,7 @@ The installer verifies the release checksum and installs the executable to `~/.l
 curl -fsSL https://raw.githubusercontent.com/mattmezza/dirlane/main/install.sh | sh
 ```
 
-Pass `-s -- v0.2.0` after `sh` to install a specific release. Set `DIRLANE_INSTALL_DIR` to choose an alternate binary directory. Releases include statically linked x86-64 and AArch64 binaries.
+Pass `-s -- v0.2.1` after `sh` to install a specific release. Set `DIRLANE_INSTALL_DIR` to choose an alternate binary directory. Releases include statically linked x86-64 and AArch64 binaries.
 
 For a source build, install a C compiler, Make, pkg-config, and the development packages for X11, Cairo with Xlib, Pango, Fontconfig, GLib/GIO, libarchive, and libwebp. The Makefile uses the vendored CUI revision.
 
@@ -28,7 +28,7 @@ For a user install from source, run `make clean install PREFIX="$HOME/.local"`. 
 
 Run `dirlane` or `dirlane ~/Downloads` to open a window. Repeat the command or press **Ctrl+N** to open another. Use `--reuse` to navigate an existing window. `dirlane --reveal ~/Downloads/report.pdf` selects the file in the window that handles commands. Add `--new-window` to reveal it separately.
 
-Details view has configurable, resizable columns. Icons view shows image thumbnails. Compact view packs filenames into columns. Drag either sidebar divider to resize it. The inspector opens automatically for a single selection. Its Preview tab can open the file in View or let you choose another app. Turn off **Automatic inspector** in the View menu to control the panel with **F4**.
+Details view has configurable, resizable columns. Icons view shows image thumbnails. Compact view packs filenames into columns. Drag either sidebar divider to resize it. The inspector opens automatically for a single selection. Its Preview tab can open the file in View or let you choose another app. Right-click the inspector button or use **Automatic inspector** in the View menu to switch between automatic mode and manual control with **F4**.
 
 | Shortcut | Action |
 | --- | --- |
@@ -41,17 +41,17 @@ Details view has configurable, resizable columns. Icons view shows image thumbna
 | **Delete** or **Backspace**, **Ctrl+Z** | Move selected items to Trash, or undo the last Trash move or bulk rename. |
 | **Shift+Enter**, **Ctrl+Shift+N** | Rename the selection, or create and name a folder in place. |
 
-Drag a folder onto Favorites to pin it. Drag a favorite up or down to reorder it. Right-click a favorite to rename or remove it. Right-click a ZIP, TAR, TAR.GZ, or GZ file to extract it here or choose a destination. Right-click an empty part of the file listing for **Sort by…**. Cut and copy work across apps using the X11 clipboard. Hold **Shift** while dragging files to request a move.
+Drag a folder onto Favorites to pin it. Drag a favorite up or down to reorder it. Right-click a favorite for its options. Trash is always pinned. Right-click a ZIP, TAR, TAR.GZ, or GZ file to extract it here or choose a destination. Right-click an empty part of the file listing for **Sort by…**. The **Copy path** menu item is available for a single selection. Cut and copy work across apps using the X11 clipboard. Hold **Shift** while dragging files to request a move.
 
 The status bar shows the count and size of visible items or the current selection, plus free space. Folder totals use files directly in the listing. In Trash, use **Restore** to put items back, **Delete permanently…** for the selection, or **Empty Trash…** for all items, including ones hidden by a filter. Permanent deletion asks for confirmation.
 
-Bulk rename opens a dialog over the current folder. It previews names in the current sort order. Add a counter or a fixed-length random ID before or after the stem, and click any proposed name to edit it. The preview flags collisions before applying the batch.
+Bulk rename previews names and flags collisions as you type. Add a counter or a fixed-length random ID before or after the original name, in the current sort order. Turn off **Keep name** to build new names from the prefix, suffix, and IDs. **Keep extension** controls the extension separately. Click any proposed name to edit it individually.
 
 The Devices section of the sidebar can mount local disks when UDisks is installed. System volumes may require authorization.
 
 | Icon view and preview | Bulk rename dialog |
 | --- | --- |
-| ![Icons view with image thumbnails and the Open in View and Open in options in the inspector](screenshots/icons.webp) | ![Bulk rename dialog over the file listing with an editable before-and-after preview](screenshots/rename.webp) |
+| ![Icons view with image thumbnails and the Open in View and Open in options in the inspector](screenshots/icons.webp) | ![Bulk rename preview replacing the original filenames with numbered archive names](screenshots/rename.webp) |
 
 ![Compact view at 200% zoom with two files selected, showing the Trash actions](screenshots/trash.webp)
 
@@ -93,6 +93,6 @@ The INI supplies the starting layout for every folder. Dirlane remembers each fo
 
 Run `make check` with Xvfb, xdotool, xclip, D-Bus, and Python 3 installed. It exercises the X11 window, file operations, script picker, and FileChooser backend. The model and CUI renderer are separate from the X11 window and selection protocols so a Wayland host can reuse them.
 
-`make release name=v0.2.0` creates a draft for the pushed commit and dispatches the release workflow. GitHub Actions builds and tests each static executable before attaching it, its checksum, the installer bundle, and the relinking materials, then publishes the release.
+`make release name=v0.2.1` creates a draft for the pushed commit and dispatches the release workflow. GitHub Actions builds and tests each static executable before attaching it, its checksum, the installer bundle, and the relinking materials, then publishes the release.
 
 [MIT](LICENSE).

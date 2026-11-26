@@ -624,12 +624,6 @@ void model_favorite(App *a, const char *input, const char *label)
     a->dirty = TRUE;
 }
 
-void model_forget_favorite(App *a, int index)
-{
-    if (index < 0 || index >= (int)a->favorites->len) return;
-    state_remove_favorite(a, ((Place *)a->favorites->pdata[index])->path);
-}
-
 static void append_tree(App *a, const char *path, const char *label, int depth, gboolean symlink)
 {
     if (depth > 24 || a->places->len > 3000) return;

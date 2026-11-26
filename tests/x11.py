@@ -80,6 +80,10 @@ def rows():
     return json.loads(ctl("list"))
 
 
+def planned_names():
+    return [row["name"] for row in json.loads(ctl("bulk", "plan"))]
+
+
 def wait_file(path):
     wait_for(path.exists, f"Missing {path}")
 
@@ -97,12 +101,19 @@ def test_explorer(home):
     (home / "one.txt").write_text("one")
     (home / "two.txt").write_text("22")
     (home / ".hidden").touch()
+    state = Path(os.environ["XDG_STATE_HOME"]) / "dirlane" / "state.ini"
+    state.parent.mkdir()
+    state.write_text(f"[favorites]\npaths={home.as_uri()};\nlabels=Home;\n")
     app = start(BIN, home)
     win = window("Dirlane")
     wait_for(lambda: status()["visible"] == 6, "Initial directory")
     assert status()["location"] == str(home)
     assert status()["visibleBytes"] == 5 and status()["freeBytes"] > 0
     assert status()["autoInspector"] and not status()["inspector"]
+    assert [p["name"] for p in json.loads(ctl("favorites"))] == ["Home", "Trash"], "Recover pinned Trash from legacy state"
+    click(win, 1086, 26, 3)
+    wait_for(lambda: not status()["autoInspector"], "Disable automatic inspector from toolbar")
+    assert not saved_state().getboolean("layout", "auto-inspector")
     drag(win, (489, 70), (550, 70))
     group = "folder " + home.as_uri()
     assert saved_state().getint(group, "name") == 326
@@ -110,12 +121,23 @@ def test_explorer(home):
     wait_for(lambda: any(p["name"] == "Camera" for p in json.loads(ctl("favorites"))), "Drag to favorites")
     drag(win, (100, 162), (80, 98))
     assert [p["name"] for p in json.loads(ctl("favorites"))] == ["Camera", "Home", "Trash"]
+    click(win, 100, 162, 3)
+    key(win, "Down", "Down", "Return")
+    typing(win, "Wastebasket")
+    key(win, "Return")
+    assert [p["name"] for p in json.loads(ctl("favorites"))] == ["Camera", "Home", "Wastebasket"]
+    removed = sp.run([BIN, "ctl", "unfavorite", "trash:"], capture_output=True, timeout=10)
+    assert removed.returncode != 0 and b"Trash stays in Favorites" in removed.stderr
+    ctl("favorite", "trash:///", "Trash")
     click(win, 300, 500, 3)
     key(win, *["Down"] * 5, "Return", "Down", "Down", "Return")
     assert status()["sort"] == "size", "Sort from empty-space context menu"
     ctl("sort", "name", "asc")
     click(win, 274, 103)
     wait_for(lambda: status()["selected"] == [str(home / "Camera")], "Click did not select the first row")
+    assert not status()["inspector"]
+    click(win, 1086, 26, 3)
+    wait_for(lambda: status()["autoInspector"], "Enable automatic inspector from toolbar")
     assert status()["inspector"]
     key(win, "shift+Down")
     assert status()["selected"] == [str(home / "Camera"), str(home / "Handoff")]
@@ -159,19 +181,42 @@ def test_explorer(home):
     typing(win, "report")
     key(win, "Return")
     wait_file(home / "report.txt")
-    ctl("select", "report.txt", "two.txt")
-    assert status()["selectedBytes"] == 5 and not status()["inspector"]
     report_y = 103 + 30 * next(i for i, row in enumerate(rows()) if row["name"] == "report.txt")
     click(win, 300, report_y, 3)
-    key(win, "Down", "Return")
-    wait_for(lambda: len(json.loads(ctl("bulk", "plan"))) == 2, "Bulk rename did not open")
-    ctl("bulk", "configure", "draft-", "", "7", "2", "0", "before")
-    ctl("bulk", "edit", "1", "archive.zip")
-    assert json.loads(ctl("bulk", "plan"))[0]["problem"] == "Already exists"
+    key(win, *["Down"] * 7, "Return")
+    assert run("xclip", "-selection", "clipboard", "-o").decode().strip() == str(home / "report.txt")
+    ctl("select", "report.txt", "two.txt")
+    assert status()["selectedBytes"] == 5 and not status()["inspector"]
+    click(win, 300, report_y, 3)
+    key(win, *["Down"] * 5, "Return")  # Wraps to Bulk rename when Copy path is absent.
+    click(win, 120, 247)
+    typing(win, "draft-")
+    wait_for(lambda: planned_names() == ["draft-01-report.txt", "draft-02-two.txt"], "Live prefix preview")
+    click(win, 720, 247)
+    typing(win, "3")
+    assert planned_names() == ["draft-001-report.txt", "draft-002-two.txt"], "Live digits preview"
+    key(win, "Escape")
+    assert planned_names() == ["draft-01-report.txt", "draft-02-two.txt"], "Escape restores the prior rule"
+    click(win, 320, 288)
+    assert planned_names() == ["draft-01.txt", "draft-02.txt"], "Replace the original names"
+    click(win, 520, 247)
+    typing(win, "7")
+    assert planned_names() == ["draft-07.txt", "draft-08.txt"], "Live start preview"
+    ctl("bulk", "configure", "draft-", "", "7", "2", "0", "before", "replace-name")
+    assert planned_names() == ["draft-07.txt", "draft-08.txt"]
+    click(win, 650, 359)
+    key(win, "ctrl+a")
+    typing(win, "archive.zip")
+    assert json.loads(ctl("bulk", "plan"))[0]["problem"] == "Already exists", "Live collision check"
+    key(win, "Escape")
+    assert planned_names() == ["draft-07.txt", "draft-08.txt"], "Escape restores the prior row"
     ctl("bulk", "edit", "1", "draft-07-report.txt")
-    ctl("bulk", "apply")
+    click(win, 330, 247)
+    typing(win, "-v2")
+    assert planned_names() == ["draft-07-report.txt", "draft-08-v2.txt"], "Individual edit survives a rule change"
+    click(win, 990, 525)
     wait_file(home / "draft-07-report.txt")
-    wait_file(home / "draft-08-two.txt")
+    wait_file(home / "draft-08-v2.txt")
     wait_for(lambda: not status()["busy"], "Bulk rename did not complete")
     ctl("action", "undo")
     wait_file(home / "report.txt")

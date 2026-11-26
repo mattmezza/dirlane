@@ -72,8 +72,18 @@ typedef struct {
 } Pick;
 
 typedef struct {
-    char *path, *source_name, *name, *random, *problem;
+    char *path, *source_name, *name, *random, *problem, *custom;
 } Rename;
+
+typedef enum {
+    BULK_NO_RULE = -1, BULK_PREFIX, BULK_SUFFIX, BULK_START, BULK_DIGITS, BULK_RANDOM, BULK_RULE_COUNT
+} BulkRule;
+
+typedef struct {
+    char prefix[256], suffix[256];
+    int start, digits, random;
+    gboolean keep_name, keep_ext, before, after;
+} BulkRules;
 
 typedef struct {
     char *info;
@@ -124,9 +134,9 @@ typedef struct {
     char edit[8192];
     gboolean focus_edit;
     GPtrArray *bulk;
-    int bulk_start, bulk_digits, bulk_random, bulk_edit;
-    char bulk_prefix[256], bulk_suffix[256];
-    gboolean bulk_keep_ext, bulk_before, bulk_after;
+    BulkRules bulk_rules;
+    BulkRule bulk_rule;
+    int bulk_edit;
     Job *job;
     Job *deferred;
     Job *purge;
@@ -155,7 +165,7 @@ void state_read(App *);
 void state_folder(App *);
 void state_write(App *, StateChange, Column);
 void state_favorite(App *, const char *path, const char *label);
-void state_remove_favorite(App *, const char *path);
+gboolean state_remove_favorite(App *, const char *path);
 void state_reorder_favorite(App *, const char *path, const char *target, gboolean after);
 
 void model_init(App *);
@@ -179,7 +189,6 @@ Entry *model_single_selection(App *);
 GPtrArray *model_selection(App *);
 guint64 model_selected_bytes(App *);
 void model_favorite(App *, const char *, const char *);
-void model_forget_favorite(App *, int);
 void model_sort(App *, Column);
 void model_notice(App *, const char *, ...) G_GNUC_PRINTF(2, 3);
 
@@ -217,6 +226,8 @@ gboolean archive_supported(const char *);
 Rename *rename_new(const char *, const char *);
 void rename_free(gpointer);
 void bulk_start(App *);
+void bulk_set_rule(BulkRules *, BulkRule, const char *);
+void bulk_set_name(App *, guint, const char *);
 void bulk_rebuild(App *, gboolean);
 gboolean bulk_validate(App *);
 void bulk_apply(App *);

@@ -543,7 +543,7 @@ void rename_free(gpointer data)
 {
     Rename *r = data;
     g_free(r->path); g_free(r->name); g_free(r->source_name);
-    g_free(r->random); g_free(r->problem); g_free(r);
+    g_free(r->random); g_free(r->problem); g_free(r->custom); g_free(r);
 }
 
 static gboolean rename_plan(GPtrArray *plan, gboolean mark)
@@ -799,12 +799,14 @@ void job_cancel(App *app)
     app->dirty = TRUE;
 }
 
-static char *random_text(int size)
+enum { BULK_RANDOM_MAX = 24 };
+
+static char *random_text(void)
 {
     static const char chars[] = "abcdefghjkmnpqrstuvwxyz23456789";
-    char *out = g_malloc(size + 1);
-    for (int i = 0; i < size; ++i) out[i] = chars[g_random_int_range(0, sizeof chars - 1)];
-    out[size] = 0;
+    char *out = g_malloc(BULK_RANDOM_MAX + 1);
+    for (int i = 0; i < BULK_RANDOM_MAX; ++i) out[i] = chars[g_random_int_range(0, sizeof chars - 1)];
+    out[BULK_RANDOM_MAX] = 0;
     return out;
 }
 
@@ -819,42 +821,71 @@ void bulk_start(App *app)
             g_ptr_array_add(app->bulk, rename_new(paths->pdata[i], name));
             g_free(name);
         }
-        app->bulk_keep_ext = TRUE;
-        app->bulk_before = TRUE;
-        app->bulk_after = FALSE;
-        app->bulk_prefix[0] = app->bulk_suffix[0] = 0;
-        app->bulk_start = 1;
-        app->bulk_digits = 2;
-        app->bulk_random = 0;
+        app->bulk_rules = (BulkRules){.start=1, .digits=2, .keep_name=TRUE, .keep_ext=TRUE, .before=TRUE};
+        app->bulk_rule = BULK_NO_RULE;
         app->bulk_edit = -1;
-        bulk_rebuild(app, TRUE);
+        bulk_rebuild(app, FALSE);
     }
     g_ptr_array_unref(paths);
+}
+
+void bulk_set_rule(BulkRules *rules, BulkRule rule, const char *text)
+{
+    gint64 value = rule >= BULK_START ? g_ascii_strtoll(text, NULL, 10) : 0;
+    switch (rule) {
+    case BULK_PREFIX: g_strlcpy(rules->prefix, text, sizeof rules->prefix); break;
+    case BULK_SUFFIX: g_strlcpy(rules->suffix, text, sizeof rules->suffix); break;
+    case BULK_START: rules->start = CLAMP(value, 0, 99999999); break;
+    case BULK_DIGITS: rules->digits = CLAMP(value, 0, 12); break;
+    case BULK_RANDOM: rules->random = CLAMP(value, 0, BULK_RANDOM_MAX); break;
+    default: break;
+    }
+}
+
+void bulk_set_name(App *app, guint index, const char *name)
+{
+    Rename *row = app->bulk->pdata[index];
+    g_free(row->custom);
+    row->custom = g_strdup(name);
+    g_free(row->name);
+    row->name = g_strdup(name);
+    bulk_validate(app);
+    app->dirty = TRUE;
+}
+
+static char *bulk_name(const Rename *row, const BulkRules *rules, guint index)
+{
+    const char *ext = row->source_name + strlen(row->source_name);
+    gsize len = strlen(row->source_name);
+    if (rules->keep_ext) separate_name(row->source_name, &ext, &len);
+    char counter[32] = "";
+    if (rules->digits) g_snprintf(counter, sizeof counter, "%0*u", rules->digits, (unsigned)rules->start + index);
+    g_autofree char *id = g_strdup_printf("%s%.*s", counter, rules->random, row->random ? row->random : "");
+    if (!rules->keep_name) {
+        const char *token = rules->before || rules->after ? id : "";
+        if (!*rules->prefix && !*rules->suffix && !*token) return g_strdup("");
+        return g_strconcat(rules->prefix, token, rules->suffix, ext, NULL);
+    }
+    gboolean before = rules->before && *id, after = rules->after && *id;
+    return g_strdup_printf("%s%s%s%.*s%s%s%s%s", rules->prefix, before ? id : "", before ? "-" : "",
+                           (int)len, row->source_name, after ? "-" : "", after ? id : "", rules->suffix, ext);
 }
 
 void bulk_rebuild(App *app, gboolean randomize)
 {
     if (!app->bulk) return;
+    BulkRules rules = app->bulk_rules;
+    gboolean editing = app->field == BULK_EDIT;
+    if (editing && app->bulk_rule != BULK_NO_RULE) bulk_set_rule(&rules, app->bulk_rule, app->edit);
     for (guint i = 0; i < app->bulk->len; ++i) {
         Rename *r = app->bulk->pdata[i];
-        if (randomize || !r->random || (int)strlen(r->random) != app->bulk_random) {
+        if (rules.random && (randomize || !r->random)) {
             g_free(r->random);
-            r->random = random_text(app->bulk_random);
+            r->random = random_text();
         }
-        char *n = app->bulk_digits ?
-                  g_strdup_printf("%0*u", app->bulk_digits, (unsigned)app->bulk_start + i) : g_strdup("");
-        char *suffix = g_strconcat(n, r->random, (*n || *r->random) ? "-" : "", NULL);
-        const char *ext = r->source_name + strlen(r->source_name);
-        gsize len = strlen(r->source_name);
-        if (app->bulk_keep_ext) separate_name(r->source_name, &ext, &len);
         g_free(r->name);
-        r->name = g_strdup_printf("%s%s%.*s%s%s%s", app->bulk_prefix, app->bulk_before ? suffix : "",
-                                  (int)len, r->source_name, app->bulk_after && (*n || *r->random) ? "-" : "",
-                                  app->bulk_after ? n : "", app->bulk_after ? r->random : "");
-        char *joined = g_strconcat(r->name, app->bulk_suffix, ext, NULL);
-        g_free(r->name);
-        r->name = joined;
-        g_free(n); g_free(suffix);
+        if (editing && app->bulk_edit == (int)i) r->name = g_strdup(app->edit);
+        else r->name = r->custom ? g_strdup(r->custom) : bulk_name(r, &rules, i);
     }
     bulk_validate(app);
     app->dirty = TRUE;
@@ -871,6 +902,7 @@ void bulk_apply(App *app)
         model_notice(app, "Resolve the flagged names before renaming.");
         return;
     }
+    if (app->field == BULK_EDIT) app_submit(app);
     Job *job = job_new(BULK_RENAME, NULL, NULL, SKIP);
     job->rename = g_steal_pointer(&app->bulk);
     job_start(app, job);

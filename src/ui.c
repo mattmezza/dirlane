@@ -16,6 +16,8 @@ typedef enum {
     CONFLICT, DIALOG_CANCEL, EMPTY_TRASH, DELETE_TRASH, INSPECT_OPEN_WITH, ZOOM_SLIDER
 } HitKind;
 
+enum { RENAME_BEFORE, RENAME_AFTER, RENAME_KEEP_EXT, RENAME_KEEP_NAME, RENAME_RANDOMIZE };
+
 typedef struct {
     cui_rect bounds;
     HitKind kind;
@@ -62,7 +64,7 @@ struct Ui {
     int width, height, px, py, mx, my, menu_at, menu_scroll, menu_rows, down_x, down_y;
     int list_x, list_y, list_w, list_h, side_w, inspect_w, row_h, columns, rows_on_page, list_max;
     int content_bottom, zoom_x, zoom_w, bulk_top, bulk_height;
-    int tree_max, resize_col, resize_width, resize_x, offset_x, max_x, bulk_y, bulk_max, bulk_prop;
+    int tree_max, resize_col, resize_width, resize_x, offset_x, max_x, bulk_y, bulk_max;
     int resize_panel;
     int edit_left, edit_offset;
     float edit_size;
@@ -272,25 +274,8 @@ static void edit_changed(Ui *u)
         a->data_scroll = 0;
         model_filter(a);
     }
+    if (a->field == BULK_EDIT) bulk_rebuild(a,FALSE);
     a->dirty = TRUE;
-}
-
-static void submit_edit(Ui *u)
-{
-    App *a = u->app;
-    if (a->field == BULK_EDIT && u->bulk_prop >= 0 && a->bulk) {
-        int value = (int)g_ascii_strtoll(a->edit,NULL,10);
-        switch (u->bulk_prop) {
-        case 0: g_strlcpy(a->bulk_prefix,a->edit,sizeof a->bulk_prefix); break;
-        case 1: g_strlcpy(a->bulk_suffix,a->edit,sizeof a->bulk_suffix); break;
-        case 2: a->bulk_start = CLAMP(value,0,99999999); break;
-        case 3: a->bulk_digits = CLAMP(value,0,12); break;
-        case 4: a->bulk_random = CLAMP(value,0,24); break;
-        }
-        a->field = NORMAL;
-        u->bulk_prop = -1;
-        bulk_rebuild(a,FALSE);
-    } else app_submit(a);
 }
 
 static void toolbar(Ui *u)
@@ -308,7 +293,8 @@ static void toolbar(Ui *u)
     if (a->config.refresh_button) { icon_button(u,x,y,I_ARROW_PATH,BUTTON,ACT_REFRESH,"Refresh",TRUE,FALSE); x+=34; }
     x+=5;
     int w = u->width - 14;
-    w-=34; icon_button(u,w,y,I_INFORMATION_CIRCLE,BUTTON,ACT_INFO,"Inspector",TRUE,app_show_inspector(a));
+    w-=34; icon_button(u,w,y,I_INFORMATION_CIRCLE,BUTTON,ACT_INFO,"Inspector · right-click for automatic mode",TRUE,
+                      app_show_inspector(a));
     w-=34; icon_button(u,w,y,a->view==ICONS?I_SQUARES_2X2:(a->view==COMPACT?I_VIEW_COLUMNS:I_LIST_BULLET),
                       VIEW_MENU,0,"View options…",TRUE,FALSE);
     w-=34; icon_button(u,w,y,I_MAGNIFYING_GLASS,BUTTON,ACT_SEARCH,"Search…",TRUE,a->field==SEARCH || (a->query && *a->query));
@@ -902,27 +888,31 @@ static void bulk_modal(Ui *u)
     char *title=g_strdup_printf("Rename %u items",a->bulk->len);
     label_flags(u,rect(x,top+10,w,31),title,20,col(u,TEXT),FALSE,TRUE,FALSE);
     g_free(title);
+    const BulkRules *rules=&a->bulk_rules;
     const char *names[]={"Prefix","Suffix","Start at","Digits","Random length"};
-    char *values[]={a->bulk_prefix,a->bulk_suffix,g_strdup_printf("%d",a->bulk_start),
-                    g_strdup_printf("%d",a->bulk_digits),g_strdup_printf("%d",a->bulk_random)};
-    int each=(w-32)/5;
-    for (int i=0;i<5;++i) {
+    char *values[]={a->bulk_rules.prefix,a->bulk_rules.suffix,g_strdup_printf("%d",rules->start),
+                    g_strdup_printf("%d",rules->digits),g_strdup_printf("%d",rules->random)};
+    int each=(w-32)/BULK_RULE_COUNT;
+    for (BulkRule i=BULK_PREFIX;i<BULK_RULE_COUNT;++i) {
         int left=x+i*(each+8);
         heading(u,left,top+50,each,names[i]);
         cui_rect b=rect(left,top+73,each,30);
-        if (a->field==BULK_EDIT&&u->bulk_prop==i) edit_display(u,b,13,NULL);
+        if (a->field==BULK_EDIT&&a->bulk_rule==i) edit_display(u,b,13,NULL);
         else {
             outline(u,b,col(u,SURFACE),col(u,LINE),a->config.radius);
             label(u,rect(left+9,top+73,each-18,30),*values[i]?values[i]:"—",13,col(u,TEXT));
             hit(u,b,BULK_PROP,i,NULL);
         }
     }
-    for (int i=2;i<5;++i) g_free(values[i]);
-    int toggle=(MIN(w,440)-24)/4;
-    text_button(u,rect(x,top+114,toggle-7,28),"Before",BULK_TOGGLE,0,a->bulk_before,TRUE);
-    text_button(u,rect(x+toggle,top+114,toggle-7,28),"After",BULK_TOGGLE,1,a->bulk_after,TRUE);
-    text_button(u,rect(x+toggle*2,top+114,toggle+17,28),"Keep extension",BULK_TOGGLE,2,a->bulk_keep_ext,TRUE);
-    text_button(u,rect(x+toggle*3+24,top+114,toggle-7,28),"Randomize",BULK_TOGGLE,3,FALSE,a->bulk_random>0);
+    for (int i=BULK_START;i<BULK_RULE_COUNT;++i) g_free(values[i]);
+    text_button(u,rect(x,top+114,50,28),"Before",BULK_TOGGLE,RENAME_BEFORE,rules->before,TRUE);
+    text_button(u,rect(x+56,top+114,46,28),"After",BULK_TOGGLE,RENAME_AFTER,rules->after,TRUE);
+    text_button(u,rect(x+108,top+114,103,28),"Keep extension",BULK_TOGGLE,RENAME_KEEP_EXT,rules->keep_ext,TRUE);
+    text_button(u,rect(x+217,top+114,86,28),"Keep name",BULK_TOGGLE,RENAME_KEEP_NAME,rules->keep_name,TRUE);
+    int random=rules->random;
+    if (a->field==BULK_EDIT && a->bulk_rule==BULK_RANDOM)
+        random=g_ascii_strtoll(a->edit,NULL,10)>0;
+    text_button(u,rect(x+309,top+114,79,28),"Randomize",BULK_TOGGLE,RENAME_RANDOMIZE,FALSE,random>0);
     int y=top+158;
     heading(u,x+8,y,w/2,"ORIGINAL");
     heading(u,x+8+w/2,y,w/2,"NEW NAME");
@@ -937,13 +927,13 @@ static void bulk_modal(Ui *u)
         if (i%2==0) paint(u,rect(x,y,w,29),col(u,SURFACE),a->config.radius);
         label(u,rect(x+8,y,w/2-13,29),r->source_name,13,col(u,MUTED));
         cui_rect b=rect(x+w/2,y,w/2-14,29);
-        if (a->field==BULK_EDIT&&a->bulk_edit==i) edit_display(u,b,13,NULL);
+        int warning=r->problem?MIN(100,w/4):0;
+        if (a->field==BULK_EDIT&&a->bulk_edit==i) edit_display(u,rect(b.x,b.y,b.w-warning,b.h),13,NULL);
         else {
-            int warning=r->problem?MIN(100,w/4):0;
             label(u,rect(b.x+8,y,b.w-warning-12,29),r->name,13,col(u,r->problem?ERROR_COLOR:TEXT));
-            if (r->problem) label(u,rect(b.x+b.w-warning,y,warning,29),r->problem,11,col(u,ERROR_COLOR));
             hit(u,b,BULK_ROW,i,"Edit planned name…");
         }
+        if (warning) label(u,rect(b.x+b.w-warning+4,y,warning-4,29),r->problem,11,col(u,ERROR_COLOR));
     }
     scrollbar(u,x+w-9,u->bulk_top,u->bulk_height,u->bulk_y,u->bulk_max,BULK_SCROLL,rows);
     gboolean ready=TRUE;
@@ -1026,9 +1016,12 @@ static void context(Ui *u, Hit *item, int x, int y)
 {
     App *a=u->app;
     menu_begin(u,x,y);
-    if (item && item->kind==FAVORITE) {
+    if (item && item->kind==BUTTON && item->data==ACT_INFO) {
+        app_toggle_auto_inspector(a);
+    } else if (item && item->kind==FAVORITE) {
         menu_add(u,MENU_RENAME_FAVORITE,"Rename favorite…",0,FALSE)->key=g_strdup(item->path);
-        menu_add(u,MENU_REMOVE_FAVORITE,"Remove favorite",0,FALSE)->key=g_strdup(item->path);
+        if (strcmp(item->path,TRASH))
+            menu_add(u,MENU_REMOVE_FAVORITE,"Remove favorite",0,FALSE)->key=g_strdup(item->path);
     } else if (item&&(item->kind==PLACE||item->kind==MOUNT||item->kind==EXPAND)) {
         Place *p=a->places->pdata[item->data];
         if (p->path) menu_add(u,MENU_ADD_FAVORITE,"Add to favorites",item->data,FALSE);
@@ -1057,7 +1050,7 @@ static void context(Ui *u, Hit *item, int x, int y)
             menu_add(u,MENU_ACTION,"Cut",ACT_CUT,FALSE);
             menu_add(u,MENU_ACTION,"Copy",ACT_COPY,FALSE);
         }
-        menu_add(u,MENU_ACTION,"Copy path",ACT_COPY_PATH,FALSE);
+        if (single) menu_add(u,MENU_ACTION,"Copy path",ACT_COPY_PATH,FALSE);
         if (single && e->directory) menu_add(u,MENU_ADD_FAVORITE,"Add to favorites",-1,FALSE);
         if (a->pick.mode==BROWSE && selection_is_archives(a)) {
             menu_add(u,MENU_HERE,"Extract here",0,FALSE);
@@ -1237,7 +1230,7 @@ Ui *ui_new(App *a, const cui_color *colors)
     u->thumbs=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,cache_free);
     u->strings=g_string_chunk_new(8192);
     u->edit=cui_edit_create((cui_edit_config){.buffer=u->edit_buffer,.capacity=sizeof u->edit_buffer,.history_bytes=262144,.max_history_steps=24});
-    u->resize_col=u->px=u->py=u->bulk_prop=-1;
+    u->resize_col=u->px=u->py=-1;
     if (!renderer_init(&u->r,&a->config,colors)||!u->edit) {
         ui_free(u);
         return NULL;
@@ -1422,7 +1415,7 @@ static void click(Ui *u, Hit item, int x, int y, unsigned mods, unsigned long ti
     case FILE_ROW: {
         int row=model_index(a,item.path);
         if (row>=0) {
-            if (a->field==RENAME||a->field==NEW_FOLDER) submit_edit(u);
+            if (a->field==RENAME||a->field==NEW_FOLDER) app_submit(a);
             Entry *e=a->visible->pdata[row];
             gboolean toggle=!!(mods&ControlMask), range=!!(mods&ShiftMask);
             if (!(u->pointer_drag && !toggle && !range))
@@ -1479,39 +1472,44 @@ static void click(Ui *u, Hit item, int x, int y, unsigned mods, unsigned long ti
     case BUTTON_CANCEL: app_quit(a,1); break;
     case SAVE_FIELD: app_field(a,SAVE_NAME,a->pick.name,NULL); break;
     case BULK_PROP: {
-        if (a->field==BULK_EDIT) submit_edit(u);
-        char *value=NULL;
-        if (item.data==0) value=g_strdup(a->bulk_prefix);
-        if (item.data==1) value=g_strdup(a->bulk_suffix);
-        if (item.data>=2) value=g_strdup_printf("%d",item.data==2?a->bulk_start:item.data==3?a->bulk_digits:a->bulk_random);
+        if (a->field==BULK_EDIT) app_submit(a);
+        const BulkRules *rules=&a->bulk_rules;
+        g_autofree char *value=NULL;
+        switch ((BulkRule)item.data) {
+        case BULK_PREFIX: value=g_strdup(rules->prefix); break;
+        case BULK_SUFFIX: value=g_strdup(rules->suffix); break;
+        case BULK_START: value=g_strdup_printf("%d",rules->start); break;
+        case BULK_DIGITS: value=g_strdup_printf("%d",rules->digits); break;
+        case BULK_RANDOM: value=g_strdup_printf("%d",rules->random); break;
+        default: break;
+        }
         a->bulk_edit=-1;
-        u->bulk_prop=item.data;
+        a->bulk_rule=item.data;
         app_field(a,BULK_EDIT,value,NULL);
-        g_free(value);
         break;
     }
     case BULK_ROW:
-        if (a->field==BULK_EDIT) submit_edit(u);
-        u->bulk_prop=-1;
+        if (a->field==BULK_EDIT) app_submit(a);
+        a->bulk_rule=BULK_NO_RULE;
         a->bulk_edit=item.data;
         app_field(a,BULK_EDIT,((Rename *)a->bulk->pdata[item.data])->name,NULL);
         break;
     case BULK_APPLY:
-        if (a->field==BULK_EDIT) submit_edit(u);
         bulk_apply(a);
         break;
     case BULK_TOGGLE:
-        if (a->field==BULK_EDIT) submit_edit(u);
-        if (item.data==0) a->bulk_before=!a->bulk_before;
-        if (item.data==1) a->bulk_after=!a->bulk_after;
-        if (item.data==2) a->bulk_keep_ext=!a->bulk_keep_ext;
-        bulk_rebuild(a,item.data==3);
+        if (a->field==BULK_EDIT) app_submit(a);
+        if (item.data==RENAME_BEFORE) a->bulk_rules.before=!a->bulk_rules.before;
+        if (item.data==RENAME_AFTER) a->bulk_rules.after=!a->bulk_rules.after;
+        if (item.data==RENAME_KEEP_EXT) a->bulk_rules.keep_ext=!a->bulk_rules.keep_ext;
+        if (item.data==RENAME_KEEP_NAME) a->bulk_rules.keep_name=!a->bulk_rules.keep_name;
+        bulk_rebuild(a,item.data==RENAME_RANDOMIZE);
         break;
     case JOB_CANCEL: job_cancel(a); break;
     case CONFLICT: app_job_policy(a,item.data); break;
     case DIALOG_CANCEL:
         if (item.data==1) { a->field=NORMAL; g_clear_pointer(&a->bulk,g_ptr_array_unref); }
-        else if (item.data==2) submit_edit(u);
+        else if (item.data==2) app_submit(a);
         else app_escape(a);
         break;
     }
@@ -1587,7 +1585,7 @@ void ui_pointer(Ui *u, int x, int y, unsigned button, gboolean down, unsigned mo
     }
     if (current) click(u,*current,x,y,mods,time);
     else if (!a->bulk&&in_listing(u,x,y)&&y>=u->list_y&&y<u->list_y+u->list_h&&!(mods&(ControlMask|ShiftMask))) {
-        if (a->field==RENAME||a->field==NEW_FOLDER) submit_edit(u);
+        if (a->field==RENAME||a->field==NEW_FOLDER) app_submit(a);
         model_clear_selection(a);
     }
 }
@@ -1728,7 +1726,7 @@ gboolean ui_key(Ui *u, unsigned long key, unsigned mods, const char *input, int 
     if (a->field!=NORMAL) {
         edit_sync(u);
         cui_edit_state s=cui_edit_get_state(u->edit);
-        if (key==XK_Return||key==XK_KP_Enter) submit_edit(u);
+        if (key==XK_Return||key==XK_KP_Enter) app_submit(a);
         else if (key==XK_BackSpace) {
             if (ctrl) cui_edit_backspace_word(u->edit); else cui_edit_backspace_grapheme(u->edit);
         } else if ((key==XK_Delete||key==XK_KP_Delete)&&!shift) {

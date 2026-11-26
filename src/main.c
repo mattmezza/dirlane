@@ -257,7 +257,7 @@ char *command(App *app,int argc,const char *const *argv,gboolean *success)
         return NULL;
     }
     if (!strcmp(verb,"favorite")&&(argc==2||argc==3)) {
-        model_favorite(app,argv[1],argc==3?argv[2]:NULL);state_write(app);return NULL;
+        model_favorite(app,argv[1],argc==3?argv[2]:NULL);state_favorites(app);return NULL;
     }
     if (!strcmp(verb,"unfavorite")&&argc==2) {
         char *path=absolute(argv[1],app->location);
@@ -400,9 +400,9 @@ static int control(int argc,const char *const *argv)
 
 int main(int argc,char **argv)
 {
-    #ifdef DIRLANE_STATIC
+#ifdef DIRLANE_STATIC
     if (!strcmp(argv[0],"/proc/self/exe")) return static_launch_desktop(argc,argv);
-    #endif
+#endif
     setlocale(LC_ALL,"");
     char *self=g_file_read_link("/proc/self/exe",NULL);
     executable=self?self:argv[0];

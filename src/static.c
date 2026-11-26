@@ -7,6 +7,10 @@ const char *__real_g_getenv(const char *);
 
 const char *__wrap_g_getenv(const char *name)
 {
+    /* Static GIO cannot load shared plugins. Keep these overrides inside the process. */
+    if (!strcmp(name, "GIO_MODULE_DIR")) return "/dev/null";
+    if (!strcmp(name, "GIO_EXTRA_MODULES")) return NULL;
+    if (!strcmp(name, "GIO_USE_VFS")) return "local";
     const char *value = __real_g_getenv(name);
     if (!value && !strcmp(name, "GIO_LAUNCH_DESKTOP")) return "/proc/self/exe";
     return value;

@@ -97,9 +97,9 @@ typedef struct {
     GPtrArray *monitors;
     GVolumeMonitor *volumes;
     GObject *mount_monitor;
-    GCancellable *scan_cancel;
-    unsigned load_serial, scans, refresh_source;
-    guint64 free_bytes;
+    GCancellable *scan_cancel, *child_cancel;
+    unsigned load_serial, scans, children, refresh_source;
+    guint64 free_bytes, visible_bytes;
     gboolean free_known;
     int history_at, result, data_scroll, side_scroll, inspector_tab;
     View view;
@@ -118,7 +118,7 @@ typedef struct {
     char *state_path;
     GPtrArray *outputs, *reveal_after;
     gboolean portal_result;
-    gboolean quitting, close_after_job, creating, session_state;
+    gboolean quitting, close_after_job, creating;
     dev_t new_dev;
     ino_t new_ino;
 } App;
@@ -137,6 +137,7 @@ void settings_init(Settings *, const char *);
 void settings_clear(Settings *);
 void state_read(App *);
 void state_write(App *);
+void state_favorites(App *);
 
 void model_init(App *);
 void model_clear(App *);
@@ -145,6 +146,7 @@ void model_refresh(App *);
 void model_history(App *, int);
 void model_filter(App *);
 void model_places(App *);
+GPtrArray *model_trashed(GCancellable *);
 void model_expand(App *, const char *);
 void model_select(App *, int, gboolean, gboolean);
 void model_select_path(App *, const char *, gboolean);

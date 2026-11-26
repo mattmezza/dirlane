@@ -33,7 +33,13 @@ char *absolute(const char *value, const char *base)
 {
     if (!value || !*value) return NULL;
     if (!strcmp(value, TRASH) || !strcmp(value, "trash:")) return g_strdup(TRASH);
-    if (g_str_has_prefix(value, "file:")) return g_filename_from_uri(value, NULL, NULL);
+    if (g_str_has_prefix(value, "file:")) {
+        char *host = NULL;
+        char *name = g_filename_from_uri(value, &host, NULL);
+        if (host && g_ascii_strcasecmp(host, "localhost")) g_clear_pointer(&name, g_free);
+        g_free(host);
+        return name;
+    }
     if (!strcmp(value, "$HOME") || !strcmp(value, "~")) return g_strdup(g_get_home_dir());
     if (g_str_has_prefix(value, "~/") || g_str_has_prefix(value, "$HOME/"))
         return g_canonicalize_filename(value + (value[0] == '~' ? 2 : 6), g_get_home_dir());
@@ -157,7 +163,7 @@ void settings_init(Settings *s, const char *override)
     g_free(sort);
     g_free(conflict);
 
-    static const int widths[] = {330, 91, 155, 155, 155, 110, 120};
+    static const int widths[] = {265, 91, 125, 138, 155, 110, 120};
     for (int i = 0; i < COLUMN_COUNT; ++i)
         s->widths[i] = integer(f, "column-widths", column_names[i], widths[i], 48, 2000);
     char *columns = string(f, "listing", "columns", "name,size,type,modified");
@@ -256,12 +262,13 @@ void state_read(App *a)
     g_key_file_unref(state);
 }
 
-void state_write(App *a)
+static void write_state(App *a, gboolean favorites)
 {
-    if (a->pick.mode != BROWSE || !a->state_path) return;
+    if (!a->state_path || (favorites ? !a->config.remember_favorites :
+                           a->pick.mode != BROWSE || !a->config.remember_layout)) return;
     GKeyFile *state = g_key_file_new();
     g_key_file_load_from_file(state, a->state_path, G_KEY_FILE_NONE, NULL);
-    if (a->config.remember_layout) {
+    if (!favorites) {
         g_key_file_set_integer(state, "layout", "mode", a->view);
         g_key_file_set_integer(state, "layout", "sort", a->sort);
         g_key_file_set_boolean(state, "layout", "descending", a->descending);
@@ -272,24 +279,29 @@ void state_write(App *a)
         g_key_file_set_integer(state, "layout", "zoom", a->zoom);
         for (int i = 0; i < COLUMN_COUNT; ++i)
             g_key_file_set_integer(state, "widths", column_names[i], a->column_widths[i]);
-    }
-    if (a->config.remember_favorites) {
-        const char **paths = g_new0(const char *, a->favorites->len + 1);
+    } else {
+        char **paths = g_new0(char *, a->favorites->len + 1);
         const char **labels = g_new0(const char *, a->favorites->len + 1);
         for (guint i = 0; i < a->favorites->len; ++i) {
             Place *p = g_ptr_array_index(a->favorites, i);
-            paths[i] = p->path;
+            paths[i] = !strcmp(p->path, TRASH) ? g_strdup(TRASH) : g_filename_to_uri(p->path, NULL, NULL);
             labels[i] = p->label;
         }
-        g_key_file_set_string_list(state, "favorites", "paths", paths, a->favorites->len);
+        g_key_file_set_string_list(state, "favorites", "paths", (const char *const *)paths, a->favorites->len);
         g_key_file_set_string_list(state, "favorites", "labels", labels, a->favorites->len);
-        g_free(paths);
+        g_strfreev(paths);
         g_free(labels);
     }
-    if (a->config.remember_layout || a->config.remember_favorites) {
-        char *dir = g_path_get_dirname(a->state_path);
-        if (!g_mkdir_with_parents(dir, 0700)) g_key_file_save_to_file(state, a->state_path, NULL);
-        g_free(dir);
+    char *dir = g_path_get_dirname(a->state_path);
+    GError *error = NULL;
+    if (g_mkdir_with_parents(dir, 0700)) model_notice(a, "Could not save state: %s", g_strerror(errno));
+    else if (!g_key_file_save_to_file(state, a->state_path, &error)) {
+        model_notice(a, "%s", error->message);
+        g_error_free(error);
     }
+    g_free(dir);
     g_key_file_unref(state);
 }
+
+void state_write(App *a) { write_state(a, FALSE); }
+void state_favorites(App *a) { write_state(a, TRUE); }

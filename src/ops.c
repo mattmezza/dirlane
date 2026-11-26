@@ -585,11 +585,44 @@ static gboolean process(Job *job, guint i, const char *path, GError **error)
     return FALSE;
 }
 
+typedef struct {
+    const char *path;
+    ino_t ino;
+    dev_t dev;
+} Removed;
+
+static void find_undo_records(Job *job, GArray *removed)
+{
+    if (!removed->len) return;
+    job->trash_records = g_ptr_array_new_with_free_func(rename_free);
+    GPtrArray *trash = model_trashed(NULL);
+    GHashTable *sources = g_hash_table_new(g_str_hash, g_str_equal);
+    for (guint i = 0; i < removed->len; ++i) {
+        Removed *entry = &g_array_index(removed, Removed, i);
+        g_hash_table_insert(sources, (gpointer)entry->path, entry);
+    }
+    for (guint i = 0; i < trash->len; ++i) {
+        Entry *e = trash->pdata[i];
+        Removed *origin = e->original ? g_hash_table_lookup(sources, e->original) : NULL;
+        struct stat st;
+        if (origin && e->trash_info && !g_lstat(e->path, &st) &&
+            st.st_ino == origin->ino && st.st_dev == origin->dev) {
+            Rename *record = rename_new(e->path, origin->path);
+            record->random = g_strdup(e->trash_info);
+            g_ptr_array_add(job->trash_records, record);
+            g_hash_table_remove(sources, e->original);
+        }
+    }
+    g_hash_table_unref(sources);
+    g_ptr_array_unref(trash);
+}
+
 static void job_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
 {
     (void)source;
     Job *job = data;
     guint count = job->kind == BULK_RENAME ? 1 : job->paths->len;
+    GArray *removed = g_array_new(FALSE, FALSE, sizeof(Removed));
     for (guint i = 0; i < count && !g_cancellable_is_cancelled(cancel); ++i) {
         const char *path = job->kind == BULK_RENAME ? "" : job->paths->pdata[i];
         g_mutex_lock(&job->lock);
@@ -597,7 +630,13 @@ static void job_worker(GTask *task, gpointer source, gpointer data, GCancellable
         job->current = g_filename_display_basename(path);
         g_mutex_unlock(&job->lock);
         GError *error = NULL;
+        struct stat previous;
+        gboolean was_here = job->kind == REMOVE && g_lstat(path, &previous) == 0;
         gboolean ok = process(job, i, path, &error);
+        if (ok && was_here) {
+            Removed origin = {path, previous.st_ino, previous.st_dev};
+            g_array_append_val(removed, origin);
+        }
         g_mutex_lock(&job->lock);
         if (ok) ++job->done;
         else {
@@ -607,6 +646,8 @@ static void job_worker(GTask *task, gpointer source, gpointer data, GCancellable
         g_mutex_unlock(&job->lock);
         g_clear_error(&error);
     }
+    find_undo_records(job, removed);
+    g_array_unref(removed);
     g_task_return_boolean(task, !g_cancellable_is_cancelled(cancel));
 }
 

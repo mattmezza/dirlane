@@ -157,7 +157,7 @@ void app_submit(App *app)
             return;
         }
         model_favorite(app, app->field_path, app->edit);
-        state_write(app);
+        state_favorites(app);
     } else if (field == SAVE_NAME) {
         g_free(app->pick.name);
         app->pick.name = g_strdup(app->edit);
@@ -217,7 +217,6 @@ void app_quit(App *app, int result)
         return;
     }
     end_create(app, TRUE);
-    state_write(app);
     app->quitting = TRUE;
     if (app->loop) g_main_loop_quit(app->loop);
 }
@@ -393,7 +392,9 @@ static void folder_done(GObject *source, GAsyncResult *result, gpointer data)
     GBytes *out = NULL;
     GError *error = NULL;
     GSubprocess *child = G_SUBPROCESS(source);
-    if (g_subprocess_communicate_finish(child, result, &out, NULL, &error) &&
+    gboolean finished = g_subprocess_communicate_finish(child, result, &out, NULL, &error);
+    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) g_subprocess_force_exit(child);
+    if (finished &&
         g_subprocess_get_successful(child) && out) {
         gsize size;
         const char *text = g_bytes_get_data(out, &size);
@@ -404,6 +405,7 @@ static void folder_done(GObject *source, GAsyncResult *result, gpointer data)
     g_clear_pointer(&request->paths, g_ptr_array_unref);
     g_clear_pointer(&out, g_bytes_unref);
     g_clear_error(&error);
+    --request->app->children;
     g_free(request);
 }
 
@@ -423,7 +425,8 @@ void app_extract_to(App *app)
     if (child) {
         ExtractRequest *request = g_new(ExtractRequest, 1);
         *request = (ExtractRequest){app, paths};
-        g_subprocess_communicate_async(child, NULL, NULL, folder_done, request);
+        ++app->children;
+        g_subprocess_communicate_async(child, NULL, app->child_cancel, folder_done, request);
         g_object_unref(child);
     } else {
         g_ptr_array_unref(paths);
@@ -455,24 +458,63 @@ void app_restore(App *app, GPtrArray *paths)
     }
 }
 
+typedef struct {
+    App *app;
+    char *device;
+    gboolean mounting;
+} MountRequest;
+
+static void mount_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+    MountRequest *request = data;
+    App *app = request->app;
+    GSubprocess *op = G_SUBPROCESS(source);
+    char *out = NULL, *err = NULL;
+    GError *error = NULL;
+    gboolean finished = g_subprocess_communicate_utf8_finish(op, result, &out, &err, &error);
+    if (g_error_matches(error, G_IO_ERROR, G_IO_ERROR_CANCELLED)) g_subprocess_force_exit(op);
+    if (finished && g_subprocess_get_successful(op)) {
+        model_places(app);
+        if (request->mounting) {
+            for (guint i = 0; i < app->places->len; ++i) {
+                Place *place = app->places->pdata[i];
+                if (!g_strcmp0(place->device, request->device) && place->path) {
+                    model_load(app, place->path, TRUE);
+                    break;
+                }
+            }
+        }
+        if (out && *out) model_notice(app, "%s", g_strstrip(out));
+    } else if (finished) {
+        model_notice(app, "%s", err && *err ? g_strstrip(err) : "Could not change the volume mount.");
+    } else if (!app->quitting) {
+        error_notice(app, g_steal_pointer(&error));
+    }
+    g_clear_error(&error);
+    g_free(out);
+    g_free(err);
+    g_free(request->device);
+    g_free(request);
+    --app->children;
+}
+
 void app_toggle_mount(App *app, const char *device)
 {
     for (guint i = 0; device && i < app->places->len; ++i) {
         Place *place = app->places->pdata[i];
         if (g_strcmp0(place->device, device)) continue;
-        const char *argv[] = {"udisksctl", place->path ? "unmount" : "mount", "--block-device", device, "--no-user-interaction", NULL};
+        gboolean mounting = place->path == NULL;
+        const char *argv[] = {"udisksctl", mounting ? "mount" : "unmount", "--block-device", device, NULL};
         GError *error = NULL;
         GSubprocess *op = g_subprocess_newv(argv, G_SUBPROCESS_FLAGS_STDOUT_PIPE | G_SUBPROCESS_FLAGS_STDERR_PIPE, &error);
         if (op) {
-            char *out = NULL, *err = NULL;
-            if (g_subprocess_communicate_utf8(op, NULL, NULL, &out, &err, &error)) {
-                if (g_subprocess_get_successful(op)) model_notice(app, "%s", g_strstrip(out));
-                else if (err) model_notice(app, "%s", g_strstrip(err));
-            }
-            g_free(out); g_free(err);
+            MountRequest *request = g_new(MountRequest, 1);
+            *request = (MountRequest){app, g_strdup(device), mounting};
+            ++app->children;
+            model_notice(app, "%s volume…", mounting ? "Mounting" : "Unmounting");
+            g_subprocess_communicate_utf8_async(op, NULL, app->child_cancel, mount_done, request);
             g_object_unref(op);
-        }
-        error_notice(app, error);
+        } else error_notice(app, error);
         return;
     }
 }
@@ -485,8 +527,21 @@ static void undo(App *app)
     }
     Job *job = g_ptr_array_steal_index(app->undo, app->undo->len - 1);
     if (job->kind == REMOVE) {
-        if (g_strcmp0(app->location, TRASH)) model_load(app, TRASH, TRUE);
-        model_notice(app, "Select the deleted items in Trash and choose Restore.");
+        Job *restore = job_new(RESTORE, NULL, NULL, app->config.conflict);
+        restore->trash_records = g_steal_pointer(&job->trash_records);
+        gboolean conflict = FALSE;
+        for (guint i = 0; restore->trash_records && i < restore->trash_records->len; ++i) {
+            Rename *record = restore->trash_records->pdata[i];
+            struct stat st;
+            if (!g_lstat(record->name, &st)) conflict = TRUE;
+            g_ptr_array_add(restore->paths, g_strdup(record->path));
+        }
+        if (restore->paths->len) ask_or_start(app, restore, conflict);
+        else {
+            job_free(restore);
+            if (g_strcmp0(app->location, TRASH)) model_load(app, TRASH, TRUE);
+            model_notice(app, "Choose the deleted items in Trash and select Restore.");
+        }
     } else if (job->kind == BULK_RENAME) {
         Job *reverse = job_new(BULK_RENAME, NULL, NULL, SKIP);
         reverse->rename = g_ptr_array_new_with_free_func(rename_free);

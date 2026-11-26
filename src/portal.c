@@ -1,6 +1,7 @@
 #include "dirlane.h"
 
 #include <errno.h>
+#include <fnmatch.h>
 #include <glib/gstdio.h>
 #include <signal.h>
 #include <string.h>
@@ -178,9 +179,12 @@ gboolean pick_match(const Pick *pick, const Entry *e)
     guint kind;
     const char *pattern;
     while (!match&&g_variant_iter_loop(&it,"(u&s)",&kind,&pattern)) {
-        if (!kind) match = g_pattern_match_simple(pattern,e->label);
-        else if (kind==1) match = g_content_type_is_a(e->content_type,pattern) ||
-                                  g_content_type_is_mime_type(e->content_type,pattern);
+        if (!kind) match = fnmatch(pattern,e->name,0) == 0;
+        else if (kind==1) {
+            size_t len = strlen(pattern);
+            match = (len >= 2 && !strcmp(pattern+len-2,"/*") && !strncmp(pattern,e->content_type,len-1)) ||
+                    g_content_type_is_a(e->content_type,pattern) || g_content_type_is_mime_type(e->content_type,pattern);
+        }
     }
     g_variant_unref(rules);
     g_variant_unref(current);

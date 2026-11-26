@@ -68,6 +68,7 @@ static GPtrArray *enumerate(const char *path, GCancellable *cancel, GError **err
     g_object_unref(file);
     if (!items) return NULL;
     GPtrArray *entries = g_ptr_array_new_with_free_func(entry_free);
+    GHashTable *descriptions = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, g_free);
     GFileInfo *info;
     while ((info = g_file_enumerator_next_file(items, cancel, error))) {
         Entry *e = g_new0(Entry, 1);
@@ -89,12 +90,18 @@ static GPtrArray *enumerate(const char *path, GCancellable *cancel, GError **err
                        (e->symlink && g_file_test(e->path, G_FILE_TEST_IS_DIR));
         e->content_type = e->directory ? g_strdup("inode/directory") :
                                        g_content_type_guess(e->name, NULL, 0, NULL);
-        e->type = g_content_type_get_description(e->content_type);
-        if (!e->type) e->type = g_strdup("File");
+        const char *description = g_hash_table_lookup(descriptions, e->content_type);
+        if (!description) {
+            char *type = g_content_type_get_description(e->content_type);
+            description = type ? type : g_strdup("File");
+            g_hash_table_insert(descriptions, g_strdup(e->content_type), (gpointer)description);
+        }
+        e->type = g_strdup(description);
         g_ptr_array_add(entries, e);
         g_object_unref(info);
     }
     g_object_unref(items);
+    g_hash_table_unref(descriptions);
     if (error && *error) {
         g_ptr_array_unref(entries);
         return NULL;
@@ -194,6 +201,14 @@ static void scan_trash(Scan *scan, GCancellable *cancel)
     }
     g_free(name); g_free(uid);
     g_list_free_full(mounts, (GDestroyNotify)g_unix_mount_entry_free);
+}
+
+GPtrArray *model_trashed(GCancellable *cancel)
+{
+    Scan scan = {.watch_dirs = g_ptr_array_new_with_free_func(g_free)};
+    scan_trash(&scan, cancel);
+    g_ptr_array_unref(scan.watch_dirs);
+    return scan.entries;
 }
 
 static void scan_free(gpointer data)
@@ -403,6 +418,7 @@ static int compare(gconstpointer left, gconstpointer right, gpointer data)
 void model_filter(App *a)
 {
     g_ptr_array_set_size(a->visible, 0);
+    a->visible_bytes = 0;
     char *needle = a->query ? g_utf8_casefold(a->query, -1) : NULL;
     GHashTable *visible = g_hash_table_new(g_str_hash, g_str_equal);
     for (guint i = 0; i < a->entries->len; ++i) {
@@ -411,6 +427,8 @@ void model_filter(App *a)
         e->score = fuzzy(e->folded, needle);
         if (e->score >= 0) {
             g_ptr_array_add(a->visible, e);
+            if (!e->directory)
+                a->visible_bytes = G_MAXUINT64 - a->visible_bytes < e->size ? G_MAXUINT64 : a->visible_bytes + e->size;
             g_hash_table_add(visible, e->path);
         }
     }
@@ -559,7 +577,7 @@ void model_forget_favorite(App *a, int index)
 {
     if (index < 0 || index >= (int)a->favorites->len) return;
     g_ptr_array_remove_index(a->favorites, index);
-    state_write(a);
+    state_favorites(a);
     a->dirty = TRUE;
 }
 
@@ -580,9 +598,55 @@ static void append_tree(App *a, const char *path, const char *label, int depth, 
     g_ptr_array_unref(children);
 }
 
+static void add_udisks_devices(App *a, GHashTable *devices)
+{
+    GDBusConnection *system = g_bus_get_sync(G_BUS_TYPE_SYSTEM, NULL, NULL);
+    if (!system) return;
+    GVariant *reply = g_dbus_connection_call_sync(system, "org.freedesktop.UDisks2",
+        "/org/freedesktop/UDisks2", "org.freedesktop.DBus.ObjectManager", "GetManagedObjects", NULL,
+        G_VARIANT_TYPE("(a{oa{sa{sv}}})"), G_DBUS_CALL_FLAGS_NO_AUTO_START, 280, NULL, NULL);
+    g_object_unref(system);
+    if (!reply) return;
+    GVariant *objects = g_variant_get_child_value(reply, 0);
+    GVariantIter it;
+    g_variant_iter_init(&it, objects);
+    GVariant *properties;
+    const char *object;
+    while (g_variant_iter_next(&it, "{&o@a{sa{sv}}}", &object, &properties)) {
+        (void)object;
+        GVariant *block = g_variant_lookup_value(properties, "org.freedesktop.UDisks2.Block", G_VARIANT_TYPE_VARDICT);
+        GVariant *fs = g_variant_lookup_value(properties, "org.freedesktop.UDisks2.Filesystem", G_VARIANT_TYPE_VARDICT);
+        if (block && fs) {
+            const char *device = NULL, *label = NULL, *usage = NULL;
+            gboolean ignore = FALSE;
+            g_variant_lookup(block, "PreferredDevice", "^&ay", &device);
+            g_variant_lookup(block, "IdLabel", "&s", &label);
+            g_variant_lookup(block, "IdUsage", "&s", &usage);
+            g_variant_lookup(block, "HintIgnore", "b", &ignore);
+            GVariant *points = g_variant_lookup_value(fs, "MountPoints", G_VARIANT_TYPE("aay"));
+            if (!ignore && device && g_str_has_prefix(device, "/dev/") &&
+                !g_str_has_prefix(device, "/dev/loop") &&
+                !g_strcmp0(usage, "filesystem") && (!points || !g_variant_n_children(points)) &&
+                !g_hash_table_contains(devices, device)) {
+                char *name = label && *label ? g_strdup(label) : g_path_get_basename(device);
+                add_place(a->places, NULL, name, 0, FALSE, FALSE, TRUE, device);
+                g_hash_table_add(devices, g_strdup(device));
+                g_free(name);
+            }
+            g_clear_pointer(&points, g_variant_unref);
+        }
+        g_clear_pointer(&block, g_variant_unref);
+        g_clear_pointer(&fs, g_variant_unref);
+        g_variant_unref(properties);
+    }
+    g_variant_unref(objects);
+    g_variant_unref(reply);
+}
+
 static void add_mounts(App *a)
 {
     GHashTable *seen = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    GHashTable *devices = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     GList *mounts = g_volume_monitor_get_mounts(a->volumes);
     for (GList *it = mounts; it; it = it->next) {
         GMount *mount = it->data;
@@ -628,14 +692,17 @@ static void add_mounts(App *a)
         }
         if (!g_volume_can_mount(volume)) continue;
         char *device = g_volume_get_identifier(volume, G_VOLUME_IDENTIFIER_KIND_UNIX_DEVICE);
-        if (device) {
+        if (device && !g_hash_table_contains(devices, device)) {
             char *label = g_volume_get_name(volume);
             add_place(a->places, NULL, label, 0, FALSE, FALSE, TRUE, device);
+            g_hash_table_add(devices, g_strdup(device));
             g_free(label);
         }
         g_free(device);
     }
     g_list_free_full(volumes, g_object_unref);
+    add_udisks_devices(a, devices);
+    g_hash_table_unref(devices);
     g_hash_table_unref(seen);
 }
 
@@ -682,6 +749,7 @@ void model_init(App *a)
     a->selected = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     a->expanded = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     a->outputs = g_ptr_array_new_with_free_func(g_free);
+    a->child_cancel = g_cancellable_new();
     a->history_at = -1;
     a->result = 1;
     a->volumes = g_volume_monitor_get();
@@ -706,7 +774,9 @@ void model_clear(App *a)
     if (a->mount_monitor) g_signal_handlers_disconnect_by_data(a->mount_monitor, a);
     g_clear_object(&a->mount_monitor);
     g_ptr_array_unref(a->monitors);
-    while (a->scans) g_main_context_iteration(NULL, TRUE);
+    g_cancellable_cancel(a->child_cancel);
+    while (a->scans || a->children) g_main_context_iteration(NULL, TRUE);
+    g_clear_object(&a->child_cancel);
     g_ptr_array_unref(a->entries); g_ptr_array_unref(a->visible);
     g_ptr_array_unref(a->favorites); g_ptr_array_unref(a->places); g_ptr_array_unref(a->history);
     g_ptr_array_unref(a->undo);

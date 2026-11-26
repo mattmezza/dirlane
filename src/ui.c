@@ -65,7 +65,8 @@ struct Ui {
     int edit_left, edit_offset;
     float edit_size;
     unsigned long pressed_at;
-    gint64 entered_at;
+    gint64 entered_at, menu_open_at;
+    float menu_alpha;
     char *last_click, *visibility_cursor;
     gboolean pointer_drag, page_drag, dragging, closing, draw_all, menu_block, tip_ready, after_scroll;
 };
@@ -97,6 +98,10 @@ static cui_id uid(Ui *u)
 
 static void box(Ui *u, cui_rect b, cui_box options)
 {
+    if (u->layer == 2 && u->menu_alpha < 1.0f) {
+        options.opacity = u->menu_alpha;
+        options.custom_opacity = TRUE;
+    }
     if (u->layer)
         cui_begin_portal(u->r.cui, uid(u), options, b, u->layer);
     else
@@ -538,9 +543,15 @@ static void header(Ui *u, int x, int y, int w)
             if (selected && nx + width <= x + w)
                 icon(u, nx + width - 18, y + 11, 13, a->descending ? I_ARROW_DOWN : I_ARROW_UP, col(u, ACCENT));
             hit(u, rect(start, y, end - start, 32), HEADER, c, "Sort by this column");
-            if (nx + width <= x + w) hit(u, rect(end - 4, y, 8, 32), RESIZE, c, "Resize column");
         }
         nx += width;
+    }
+    nx = x - u->offset_x;
+    for (int i = 0; i < a->config.column_count; ++i) {
+        Column c = a->config.columns[i];
+        nx += width_of(u, c);
+        if (nx > x + w) break;
+        if (nx > x + 4) hit(u, rect(nx - 4, y, 8, 32), RESIZE, c, "Resize column");
     }
     paint(u, rect(x, y + 33, w, 1), col(u, LINE), 0);
 }
@@ -811,12 +822,7 @@ static int bottom_bar(Ui *u)
     } else if (a->notice) {
         label(u,rect(40,bottom,u->width-57,32),a->notice,12,col(u,ACCENT));
     } else {
-        guint64 bytes=0;
-        for (guint i=0;i<a->visible->len;++i) {
-            Entry *e=a->visible->pdata[i];
-            if (!e->directory) bytes=G_MAXUINT64-bytes<e->size?G_MAXUINT64:bytes+e->size;
-        }
-        char *size=format_size(&a->config,bytes);
+        char *size=format_size(&a->config,a->visible_bytes);
         char *space=a->free_known?format_size(&a->config,a->free_bytes):g_strdup("—");
         char *left=g_strdup_printf("%u %s  ·  %s",a->visible->len,a->visible->len==1?"item":"items",size);
         char *right=g_strdup_printf("%s free",space);
@@ -910,6 +916,7 @@ static void menu_begin(Ui *u, int x, int y)
     g_ptr_array_set_size(u->menu,0);
     u->mx=x; u->my=y;
     u->menu_at=-1;
+    u->menu_open_at=g_get_monotonic_time();
     u->app->dirty=TRUE;
 }
 
@@ -1025,6 +1032,9 @@ static void menu_display(Ui *u)
     int x=CLAMP(u->mx,4,MAX(4,u->width-w-4));
     int y=CLAMP(u->my,4,MAX(4,u->height-h-4));
     u->layer=2;
+    double t = u->app->config.animate ? CLAMP((g_get_monotonic_time()-u->menu_open_at)/95000.0,0,1) : 1;
+    u->menu_alpha = 1 - (1-t)*(1-t);
+    if (t < 1) u->app->dirty = TRUE;
     outline(u,rect(x,y,w,h),col(u,SURFACE),col(u,LINE),u->app->config.radius+2);
     for (guint i=0;i<u->menu->len;++i) {
         MenuItem *item=u->menu->pdata[i];
@@ -1175,7 +1185,7 @@ static void menu_click(Ui *u, int index)
             model_favorite(a,((Place *)a->places->pdata[item->data])->path,NULL);
         else if (item->data==-2) model_favorite(a,a->location,NULL);
         else if (e&&e->directory) model_favorite(a,e->path,NULL);
-        state_write(a);
+        state_favorites(a);
         break;
     case MENU_REMOVE_FAVORITE: model_forget_favorite(a,item->data); break;
     case MENU_RENAME_FAVORITE:
@@ -1229,7 +1239,7 @@ static void click(Ui *u, Hit item, int x, int y, unsigned mods, unsigned long ti
         }
         break;
     case FAVORITES:
-        if (a->location&&item.data==1) { model_favorite(a,a->location,NULL); state_write(a); }
+        if (a->location&&item.data==1) { model_favorite(a,a->location,NULL); state_favorites(a); }
         break;
     case EXPAND: if (place) model_expand(a,place->path); break;
     case MOUNT: if (place) app_toggle_mount(a,place->device); break;
@@ -1448,7 +1458,7 @@ gboolean ui_drop(Ui *u,GPtrArray *paths,int x,int y,gboolean move)
                 ok=TRUE;
             }
         }
-        if (ok) state_write(a);
+        if (ok) state_favorites(a);
         g_ptr_array_unref(paths);
     } else if (paths->len) {
         const char *dest=a->location;

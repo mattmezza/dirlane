@@ -655,6 +655,8 @@ static void event(Host *h, XEvent *e)
     case ButtonPress: case ButtonRelease: {
         XButtonEvent *b=&e->xbutton;
         h->time=b->time;
+        /* Selection and navigation can change the layout between X events. */
+        if (h->app->dirty) redraw(h);
         if (e->type==ButtonRelease&&b->button==Button1&&h->drag_data&&!h->drag_dropped)
             drag_release(h,b);
         else ui_pointer(h->app->ui,b->x,b->y,b->button,e->type==ButtonPress,b->state,b->time);

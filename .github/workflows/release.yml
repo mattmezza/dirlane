@@ -103,7 +103,7 @@ jobs:
             asset="dirlane-linux-$arch"
             (cd dist && sha256sum -c "$asset.sha256")
             test -s "dist/$asset-relink.tar.gz"
-            assets+=("dist/$asset" "dist/$asset.sha256" "dist/$asset-relink.tar.gz")
+            assets+=("dist/$asset" "dist/$asset.sha256" "dist/$asset-install.tar.gz" "dist/$asset-relink.tar.gz")
           done
           gh release upload "$TAG" --clobber "${assets[@]}"
           gh release edit "$TAG" --draft=false

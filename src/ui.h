@@ -3,6 +3,8 @@
 #include "dirlane.h"
 #include "cui.h"
 #include "cui_edit.h"
+#include "cui_icon.h"
+#include "icons.h"
 #include <cairo.h>
 #include <pango/pangocairo.h>
 
@@ -11,7 +13,7 @@ typedef struct {
     PangoLayout *layout;
     PangoFontDescription *font, *mono;
     cui_color colors[COLOR_COUNT];
-    unsigned char icons[40][24 * 24 * 4];
+    cui_icon_state icons[ICON_TOTAL];
     GHashTable *images;
 } Renderer;
 
@@ -36,5 +38,6 @@ void ui_paste_text(Ui *, const char *);
 gboolean ui_drop(Ui *, GPtrArray *, int, int, gboolean);
 gboolean ui_drop_available(Ui *, int, int);
 gboolean ui_dragging(Ui *);
+gboolean ui_menu_active(Ui *);
 void ui_drag_ended(Ui *);
 #endif

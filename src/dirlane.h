@@ -14,7 +14,11 @@ typedef enum { DETAILS, ICONS, COMPACT, VIEW_COUNT } View;
 typedef enum { NAME, SIZE, TYPE, MODIFIED, CREATED, PERMISSIONS, OWNER, COLUMN_COUNT } Column;
 typedef enum { BROWSE, OPEN_FILE, OPEN_FOLDER, SAVE_FILE, EXTRACT_FOLDER } Mode;
 typedef enum { NORMAL, LOCATION, SEARCH, RENAME, NEW_FOLDER, FAVORITE_NAME, SAVE_NAME, BULK_EDIT } Field;
-typedef enum { COPY, MOVE, REMOVE, RESTORE, EXTRACT, BULK_RENAME } Operation;
+typedef enum { COPY, MOVE, REMOVE, RESTORE, EXTRACT, BULK_RENAME, PURGE } Operation;
+typedef enum {
+    SAVE_VIEW, SAVE_SORT, SAVE_HIDDEN, SAVE_THUMBS, SAVE_ZOOM, SAVE_WIDTH,
+    SAVE_SIDEBAR, SAVE_SIDEBAR_WIDTH, SAVE_INSPECTOR_WIDTH, SAVE_INSPECTOR, SAVE_AUTO_INSPECTOR
+} StateChange;
 typedef enum { SKIP, KEEP_BOTH, REPLACE } Conflict;
 typedef enum {
     ACT_BACK, ACT_FORWARD, ACT_UP, ACT_HOME, ACT_REFRESH, ACT_TERMINAL,
@@ -35,15 +39,17 @@ typedef struct {
     Column columns[COLUMN_COUNT], sort;
     int column_count, widths[COLUMN_COUNT];
     Conflict conflict;
-    gboolean descending, dirs_first, hidden, thumbnails, inspector, animate, ask_conflicts;
+    gboolean descending, dirs_first, hidden, thumbnails, inspector, auto_inspector, animate, ask_conflicts;
     gboolean remember_layout, remember_favorites, show_mounts, show_sidebar;
-    gboolean home_button, up_button, history_buttons, terminal_button, new_button;
+    gboolean home_button, refresh_button, up_button, history_buttons, terminal_button, new_button;
 } Settings;
 
 typedef struct {
     char *path, *name, *label, *folded, *collation, *content_type, *type, *owner, *link;
     char *original, *trash_info, *deleted;
     guint64 size;
+    guint64 inode;
+    guint32 device;
     gint64 modified, created;
     mode_t mode;
     gboolean directory, symlink, hidden;
@@ -70,9 +76,15 @@ typedef struct {
 } Rename;
 
 typedef struct {
+    char *info;
+    guint64 inode;
+    guint32 device;
+} TrashItem;
+
+typedef struct {
     Operation kind;
     char *target, *origin;
-    GPtrArray *paths, *trash_records, *rename;
+    GPtrArray *paths, *trash_records, *rename, *purge;
     Conflict conflict;
     GCancellable *cancel;
     GMutex lock;
@@ -91,21 +103,23 @@ typedef struct {
     Ui *ui;
     GMainLoop *loop;
     char *location, *pending_location, *selection_after, *cursor, *anchor;
-    char *notice, *query, *field_path, *confirm_path;
+    char *notice, *query, *field_path, *confirm_path, *config_path;
     GPtrArray *entries, *visible, *favorites, *places, *history, *undo;
     GHashTable *selected, *expanded;
     GPtrArray *monitors;
     GVolumeMonitor *volumes;
     GObject *mount_monitor;
+    GFileMonitor *state_monitor;
     GCancellable *scan_cancel, *child_cancel;
     unsigned load_serial, scans, children, refresh_source;
     guint64 free_bytes, visible_bytes;
+    gint64 notice_until;
     gboolean free_known;
     int history_at, result, data_scroll, side_scroll, inspector_tab;
     View view;
     Column sort;
-    gboolean descending, hidden, thumbs, inspector, sidebar, dirty, busy;
-    int zoom, column_widths[COLUMN_COUNT];
+    gboolean descending, hidden, thumbs, inspector, auto_inspector, sidebar, dirty, busy;
+    int zoom, column_widths[COLUMN_COUNT], sidebar_width, inspector_width, inspector_override;
     Field field;
     char edit[8192];
     gboolean focus_edit;
@@ -115,6 +129,8 @@ typedef struct {
     gboolean bulk_keep_ext, bulk_before, bulk_after;
     Job *job;
     Job *deferred;
+    Job *purge;
+    gboolean empty_trash;
     char *state_path;
     GPtrArray *outputs, *reveal_after;
     gboolean portal_result;
@@ -136,8 +152,11 @@ char *format_date(const Settings *, gint64);
 void settings_init(Settings *, const char *);
 void settings_clear(Settings *);
 void state_read(App *);
-void state_write(App *);
-void state_favorites(App *);
+void state_folder(App *);
+void state_write(App *, StateChange, Column);
+void state_favorite(App *, const char *path, const char *label);
+void state_remove_favorite(App *, const char *path);
+void state_reorder_favorite(App *, const char *path, const char *target, gboolean after);
 
 void model_init(App *);
 void model_clear(App *);
@@ -151,10 +170,14 @@ void model_expand(App *, const char *);
 void model_select(App *, int, gboolean, gboolean);
 void model_select_path(App *, const char *, gboolean);
 void model_select_all(App *);
+void model_clear_selection(App *);
 void model_move_cursor(App *, int, gboolean);
 Entry *model_entry(App *, const char *);
+int model_index(App *, const char *);
 Entry *model_cursor(App *);
+Entry *model_single_selection(App *);
 GPtrArray *model_selection(App *);
+guint64 model_selected_bytes(App *);
 void model_favorite(App *, const char *, const char *);
 void model_forget_favorite(App *, int);
 void model_sort(App *, Column);
@@ -171,6 +194,11 @@ void app_quit(App *, int);
 void app_extract_to(App *);
 void app_archive(App *, const char *, GPtrArray *);
 void app_restore(App *, GPtrArray *);
+void app_trash_confirm(App *, gboolean);
+void app_trash_delete(App *);
+void app_set_zoom(App *, int);
+void app_toggle_auto_inspector(App *);
+gboolean app_show_inspector(const App *);
 void app_job_policy(App *, Conflict);
 void app_cancel_dialog(App *);
 void app_toggle_mount(App *, const char *);
@@ -182,6 +210,7 @@ Job *job_new(Operation, const char *, GPtrArray *, Conflict);
 void job_free(Job *);
 void job_start(App *, Job *);
 void job_cancel(App *);
+void trash_item_free(gpointer);
 gboolean file_rename(const char *, const char *, char **, GError **);
 gboolean valid_name(const char *);
 gboolean archive_supported(const char *);

@@ -9,7 +9,8 @@
 #include <unistd.h>
 
 #define ATTRS "standard::name,standard::display-name,standard::type,standard::size," \
-              "standard::is-symlink,standard::symlink-target,unix::mode,owner::user,time::modified,time::created"
+              "standard::is-symlink,standard::symlink-target,unix::mode,unix::device,unix::inode," \
+              "owner::user,time::modified,time::created"
 
 typedef struct {
     char *path;
@@ -56,6 +57,7 @@ void model_notice(App *a, const char *fmt, ...)
     va_start(args, fmt);
     g_free(a->notice);
     a->notice = fmt ? g_strdup_vprintf(fmt, args) : NULL;
+    a->notice_until = fmt ? g_get_monotonic_time() + 5500000 : 0;
     va_end(args);
     a->dirty = TRUE;
 }
@@ -80,6 +82,8 @@ static GPtrArray *enumerate(const char *path, GCancellable *cancel, GError **err
         e->collation = g_utf8_collate_key_for_filename(e->folded, -1);
         e->hidden = e->name[0] == '.';
         e->size = g_file_info_get_size(info);
+        e->device = g_file_info_get_attribute_uint32(info, G_FILE_ATTRIBUTE_UNIX_DEVICE);
+        e->inode = g_file_info_get_attribute_uint64(info, G_FILE_ATTRIBUTE_UNIX_INODE);
         e->modified = g_file_info_get_attribute_uint64(info, G_FILE_ATTRIBUTE_TIME_MODIFIED);
         e->created = g_file_info_get_attribute_uint64(info, G_FILE_ATTRIBUTE_TIME_CREATED);
         e->mode = g_file_info_get_attribute_uint32(info, G_FILE_ATTRIBUTE_UNIX_MODE);
@@ -152,7 +156,6 @@ static void collect_trash(Scan *scan, const char *base, const char *top, GCancel
                 e->label = display_name(basename);
                 e->folded = g_utf8_casefold(e->label, -1);
                 e->collation = g_utf8_collate_key_for_filename(e->folded, -1);
-                e->trash_info = g_strdup(info_path);
                 e->deleted = g_key_file_get_string(record, "Trash Info", "DeletionDate", NULL);
                 g_free(basename);
             }
@@ -160,7 +163,7 @@ static void collect_trash(Scan *scan, const char *base, const char *top, GCancel
             g_free(escaped);
         }
         g_key_file_unref(record);
-        g_free(info_path);
+        e->trash_info = info_path;
     }
     while (entries->len) g_ptr_array_add(scan->entries, g_ptr_array_steal_index_fast(entries, entries->len - 1));
     g_ptr_array_unref(entries);
@@ -238,7 +241,8 @@ static void scan_worker(GTask *task, gpointer source, gpointer data, GCancellabl
         return;
     }
     struct statvfs space;
-    if (statvfs(disk, &space) == 0) {
+    if (statvfs(disk, &space) == 0 ||
+        (!strcmp(scan->path, TRASH) && statvfs(g_get_home_dir(), &space) == 0)) {
         scan->free_known = TRUE;
         scan->free_bytes = (guint64)space.f_bavail * space.f_frsize;
     }
@@ -281,11 +285,10 @@ static void scan_done(GObject *source, GAsyncResult *result, gpointer data)
     }
     gboolean changed_location = !a->location || strcmp(a->location, scan->path);
     if (changed_location) {
-        g_clear_pointer(&a->cursor, g_free);
-        g_clear_pointer(&a->anchor, g_free);
+        model_clear_selection(a);
         g_clear_pointer(&a->query, g_free);
+        if (a->location) model_notice(a, NULL);
         if (a->field == SEARCH) a->field = NORMAL;
-        g_hash_table_remove_all(a->selected);
         a->data_scroll = 0;
     }
     if (scan->push && (changed_location || !a->history->len)) {
@@ -297,6 +300,7 @@ static void scan_done(GObject *source, GAsyncResult *result, gpointer data)
     }
     g_free(a->location);
     a->location = g_strdup(scan->path);
+    if (changed_location) state_folder(a);
     g_ptr_array_unref(a->entries);
     a->entries = g_steal_pointer(&scan->entries);
     g_ptr_array_set_size(a->monitors, 0);
@@ -394,6 +398,17 @@ static int compare_u64(guint64 a, guint64 b)
     return (a > b) - (a < b);
 }
 
+static int compare_name(const Entry *a, const Entry *b)
+{
+    int cmp = strcmp(a->collation, b->collation);
+    return cmp ? cmp : strcmp(a->path, b->path);
+}
+
+static int compare_tree(gconstpointer left, gconstpointer right)
+{
+    return compare_name(*(Entry *const *)left, *(Entry *const *)right);
+}
+
 static int compare(gconstpointer left, gconstpointer right, gpointer data)
 {
     const Entry *a = *(Entry *const *)left, *b = *(Entry *const *)right;
@@ -410,8 +425,7 @@ static int compare(gconstpointer left, gconstpointer right, gpointer data)
     case OWNER: cmp = g_strcmp0(a->owner, b->owner); break;
     default: break;
     }
-    if (!cmp) cmp = strcmp(a->collation, b->collation);
-    if (!cmp) cmp = strcmp(a->path, b->path);
+    if (!cmp) cmp = compare_name(a, b);
     return app->descending ? -cmp : cmp;
 }
 
@@ -434,9 +448,11 @@ void model_filter(App *a)
     }
     GHashTableIter it;
     gpointer path;
+    guint selected = g_hash_table_size(a->selected);
     g_hash_table_iter_init(&it, a->selected);
     while (g_hash_table_iter_next(&it, &path, NULL))
         if (!g_hash_table_contains(visible, path)) g_hash_table_iter_remove(&it);
+    if (selected != g_hash_table_size(a->selected)) a->inspector_override = -1;
     if (a->cursor && !g_hash_table_contains(visible, a->cursor)) g_clear_pointer(&a->cursor, g_free);
     if (a->anchor && !g_hash_table_contains(visible, a->anchor)) g_clear_pointer(&a->anchor, g_free);
     g_hash_table_unref(visible);
@@ -450,10 +466,10 @@ void model_sort(App *a, Column col)
     a->descending = a->sort == col && !a->descending;
     a->sort = col;
     model_filter(a);
-    state_write(a);
+    state_write(a, SAVE_SORT, NAME);
 }
 
-static int index_of(App *a, const char *path)
+int model_index(App *a, const char *path)
 {
     for (guint i = 0; path && i < a->visible->len; ++i) {
         Entry *e = g_ptr_array_index(a->visible, i);
@@ -464,7 +480,7 @@ static int index_of(App *a, const char *path)
 
 Entry *model_entry(App *a, const char *path)
 {
-    int i = index_of(a, path);
+    int i = model_index(a, path);
     return i >= 0 ? g_ptr_array_index(a->visible, i) : NULL;
 }
 
@@ -474,13 +490,34 @@ Entry *model_cursor(App *a)
     return e && g_hash_table_contains(a->selected, e->path) ? e : NULL;
 }
 
+Entry *model_single_selection(App *a)
+{
+    if (g_hash_table_size(a->selected) != 1) return NULL;
+    GHashTableIter it;
+    gpointer path;
+    g_hash_table_iter_init(&it, a->selected);
+    g_hash_table_iter_next(&it, &path, NULL);
+    return model_entry(a, path);
+}
+
+void model_clear_selection(App *a)
+{
+    g_hash_table_remove_all(a->selected);
+    g_clear_pointer(&a->cursor, g_free);
+    g_clear_pointer(&a->anchor, g_free);
+    a->inspector_override = -1;
+    a->dirty = TRUE;
+}
+
 void model_select(App *a, int index, gboolean toggle, gboolean extend)
 {
     if (index < 0 || index >= (int)a->visible->len) return;
     Entry *e = g_ptr_array_index(a->visible, index);
     if (a->pick.mode != BROWSE && !a->pick.multiple) toggle = extend = FALSE;
+    if (toggle || extend || g_hash_table_size(a->selected) != 1 ||
+        !g_hash_table_contains(a->selected, e->path)) a->inspector_override = -1;
     if (!toggle) g_hash_table_remove_all(a->selected);
-    int anchor = extend ? index_of(a, a->anchor) : -1;
+    int anchor = extend ? model_index(a, a->anchor) : -1;
     if (anchor >= 0) {
         for (int n = MIN(anchor, index); n <= MAX(anchor, index); ++n) {
             Entry *row = g_ptr_array_index(a->visible, n);
@@ -505,14 +542,14 @@ void model_select(App *a, int index, gboolean toggle, gboolean extend)
 
 void model_select_path(App *a, const char *path, gboolean toggle)
 {
-    int i = index_of(a, path);
+    int i = model_index(a, path);
     if (i < 0 && !a->hidden) {
         for (guint n = 0; n < a->entries->len; ++n) {
             Entry *e = g_ptr_array_index(a->entries, n);
             if (!strcmp(e->path, path) && e->hidden) {
                 a->hidden = TRUE;
                 model_filter(a);
-                i = index_of(a, path);
+                i = model_index(a, path);
                 break;
             }
         }
@@ -527,6 +564,7 @@ void model_select_all(App *a)
         Entry *e = g_ptr_array_index(a->visible, i);
         g_hash_table_add(a->selected, g_strdup(e->path));
     }
+    a->inspector_override = -1;
     if (!a->cursor && a->visible->len) a->cursor = g_strdup(((Entry *)a->visible->pdata[0])->path);
     a->dirty = TRUE;
 }
@@ -534,7 +572,7 @@ void model_select_all(App *a)
 void model_move_cursor(App *a, int step, gboolean extend)
 {
     if (!a->visible->len) return;
-    int i = index_of(a, a->cursor);
+    int i = model_index(a, a->cursor);
     i = i < 0 ? (step < 0 ? (int)a->visible->len - 1 : 0) :
                 CLAMP(i + step, 0, (int)a->visible->len - 1);
     model_select(a, i, FALSE, extend);
@@ -548,6 +586,19 @@ GPtrArray *model_selection(App *a)
         if (g_hash_table_contains(a->selected, e->path)) g_ptr_array_add(out, g_strdup(e->path));
     }
     return out;
+}
+
+guint64 model_selected_bytes(App *a)
+{
+    guint remaining = g_hash_table_size(a->selected);
+    guint64 total = 0;
+    for (guint i = 0; remaining && i < a->visible->len; ++i) {
+        Entry *entry = a->visible->pdata[i];
+        if (!g_hash_table_contains(a->selected, entry->path)) continue;
+        if (!entry->directory) total += MIN(G_MAXUINT64 - total, entry->size);
+        --remaining;
+    }
+    return total;
 }
 
 void model_favorite(App *a, const char *input, const char *label)
@@ -576,9 +627,7 @@ void model_favorite(App *a, const char *input, const char *label)
 void model_forget_favorite(App *a, int index)
 {
     if (index < 0 || index >= (int)a->favorites->len) return;
-    g_ptr_array_remove_index(a->favorites, index);
-    state_favorites(a);
-    a->dirty = TRUE;
+    state_remove_favorite(a, ((Place *)a->favorites->pdata[index])->path);
 }
 
 static void append_tree(App *a, const char *path, const char *label, int depth, gboolean symlink)
@@ -589,10 +638,10 @@ static void append_tree(App *a, const char *path, const char *label, int depth, 
     if (!expanded) return;
     GPtrArray *children = enumerate(path, NULL, NULL);
     if (!children) return;
-    g_ptr_array_sort_with_data(children, compare, a);
+    g_ptr_array_sort(children, compare_tree);
     for (guint i = 0; i < children->len; ++i) {
         Entry *e = g_ptr_array_index(children, i);
-        if (e->directory && (!e->hidden || a->hidden))
+        if (e->directory && (!e->hidden || a->config.hidden))
             append_tree(a, e->path, e->label, depth + 1, e->symlink);
     }
     g_ptr_array_unref(children);
@@ -766,6 +815,7 @@ void model_init(App *a)
 
 void model_clear(App *a)
 {
+    g_clear_object(&a->state_monitor);
     if (a->refresh_source) g_source_remove(a->refresh_source);
     if (a->scan_cancel) g_cancellable_cancel(a->scan_cancel);
     g_clear_object(&a->scan_cancel);
@@ -785,7 +835,9 @@ void model_clear(App *a)
     g_clear_pointer(&a->reveal_after, g_ptr_array_unref);
     g_clear_pointer(&a->bulk, g_ptr_array_unref);
     if (a->deferred) job_free(a->deferred);
+    if (a->purge) job_free(a->purge);
     g_free(a->state_path); g_free(a->location); g_free(a->pending_location);
     g_free(a->selection_after); g_free(a->cursor); g_free(a->anchor);
     g_free(a->notice); g_free(a->query); g_free(a->field_path); g_free(a->confirm_path);
+    g_free(a->config_path);
 }

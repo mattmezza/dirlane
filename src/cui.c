@@ -3,3 +3,6 @@
 
 #define CUI_EDIT_IMPLEMENTATION
 #include "cui_edit.h"
+
+#define CUI_ICON_IMPLEMENTATION
+#include "cui_icon.h"

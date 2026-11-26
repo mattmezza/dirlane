@@ -9,7 +9,7 @@
 #include <unistd.h>
 
 #ifndef DIRLANE_VERSION
-#define DIRLANE_VERSION "0.1.0"
+#define DIRLANE_VERSION "0.2.0"
 #endif
 
 const char *executable;
@@ -22,7 +22,7 @@ static void help(void)
     puts("Dirlane — File manager and picker for X11\n"
          "\n"
          "Usage:\n"
-         "  dirlane [--config FILE] [--new-window] [DIRECTORY]\n"
+         "  dirlane [--config FILE] [--new-window | --reuse] [DIRECTORY]\n"
          "  dirlane [--new-window] --reveal FILE...\n"
          "  dirlane [--new-window] --properties FILE...\n"
          "  dirlane pick [--from DIRECTORY] [--multiple] [--folder | --save NAME]\n"
@@ -68,13 +68,18 @@ static char *status(App *app)
     char *paths=list_json(selected);
     char *path=quoted(app->location),*pending=quoted(app->pending_location);
     char *notice=quoted(app->notice),*query=quoted(app->query);
+    g_autofree char *free_bytes=app->free_known?g_strdup_printf("%" G_GUINT64_FORMAT,app->free_bytes):g_strdup("null");
     char *json=g_strdup_printf(
         "{\"location\":%s,\"pendingLocation\":%s,\"view\":\"%s\",\"sort\":\"%s\","
         "\"descending\":%s,\"zoom\":%d,\"hidden\":%s,\"thumbnails\":%s,\"inspector\":%s,"
-        "\"query\":%s,\"visible\":%u,\"selected\":%s,\"busy\":%s,\"notice\":%s}",
+        "\"autoInspector\":%s,\"sidebarWidth\":%d,\"inspectorWidth\":%d,"
+        "\"query\":%s,\"visible\":%u,\"visibleBytes\":%" G_GUINT64_FORMAT ",\"freeBytes\":%s,"
+        "\"selected\":%s,\"selectedBytes\":%" G_GUINT64_FORMAT ",\"busy\":%s,\"notice\":%s}",
         path,pending,view_names[app->view],column_names[app->sort],app->descending?"true":"false",
-        app->zoom,app->hidden?"true":"false",app->thumbs?"true":"false",app->inspector?"true":"false",
-        query,app->visible->len,paths,app->busy||app->job?"true":"false",notice);
+        app->zoom,app->hidden?"true":"false",app->thumbs?"true":"false",app_show_inspector(app)?"true":"false",
+        app->auto_inspector?"true":"false",app->sidebar_width,app->inspector_width,
+        query,app->visible->len,app->visible_bytes,free_bytes,paths,model_selected_bytes(app),
+        app->busy||app->job?"true":"false",notice);
     g_ptr_array_unref(selected);
     g_free(paths);g_free(path);g_free(pending);g_free(notice);g_free(query);
     return json;
@@ -248,7 +253,7 @@ char *command(App *app,int argc,const char *const *argv,gboolean *success)
         return NULL;
     }
     if (!strcmp(verb,"select")&&argc>=2) {
-        g_hash_table_remove_all(app->selected);
+        model_clear_selection(app);
         for (int i=1;i<argc;++i) {
             char *path=absolute(argv[i],app->location);
             if (path) model_select_path(app,path,i>1);
@@ -257,7 +262,7 @@ char *command(App *app,int argc,const char *const *argv,gboolean *success)
         return NULL;
     }
     if (!strcmp(verb,"favorite")&&(argc==2||argc==3)) {
-        model_favorite(app,argv[1],argc==3?argv[2]:NULL);state_favorites(app);return NULL;
+        state_favorite(app,argv[1],argc==3?argv[2]:NULL);return NULL;
     }
     if (!strcmp(verb,"unfavorite")&&argc==2) {
         char *path=absolute(argv[1],app->location);
@@ -282,7 +287,7 @@ char *command(App *app,int argc,const char *const *argv,gboolean *success)
                 if (argc==3) {
                     if (strcmp(argv[2],"asc")&&strcmp(argv[2],"desc")) goto invalid;
                     app->sort=i;app->descending=!strcmp(argv[2],"desc");
-                    model_filter(app);state_write(app);
+                    model_filter(app);state_write(app,SAVE_SORT,NAME);
                 } else model_sort(app,i);
                 return NULL;
             }
@@ -294,7 +299,7 @@ char *command(App *app,int argc,const char *const *argv,gboolean *success)
         return error;
     }
     if (!strcmp(verb,"rename")&&(argc==2||argc==3)) {
-        Entry *current=model_cursor(app);
+        Entry *current=model_single_selection(app);
         char *path=argc==3?absolute(argv[2],app->location):current?g_strdup(current->path):NULL;
         GError *error=NULL;
         char *result=NULL;
@@ -408,10 +413,11 @@ int main(int argc,char **argv)
     executable=self?self:argv[0];
     App app={0};
     const char *config=NULL;
-    gboolean new_window=FALSE;
+    enum { WINDOW_DEFAULT, WINDOW_NEW, WINDOW_REUSE } window_mode=WINDOW_DEFAULT;
     int at=1;
     for (;at<argc;++at) {
-        if (!strcmp(argv[at],"--new-window")) new_window=TRUE;
+        if (!strcmp(argv[at],"--new-window")) window_mode=WINDOW_NEW;
+        else if (!strcmp(argv[at],"--reuse")) window_mode=WINDOW_REUSE;
         else if (!strcmp(argv[at],"--config")&&at+1<argc) config=argv[++at];
         else break;
     }
@@ -444,7 +450,7 @@ int main(int argc,char **argv)
         files=g_new0(char *,argc-at);
         for (int i=at+1;i<argc;++i) files[i-at-1]=absolute(argv[i],NULL);
     }
-    if (!new_window&&!is_picker&&!config) {
+    if (!is_picker&&!config&&(window_mode==WINDOW_REUSE||(window_mode==WINDOW_DEFAULT&&reveal_file))) {
         Ipc ipc;
         if (ipc_init(&ipc)) {
             GPtrArray *args=g_ptr_array_new();
@@ -468,14 +474,15 @@ int main(int argc,char **argv)
             return options_error(first);
         }
     }
-    settings_init(&app.config,config);
+    app.config_path=config?absolute(config,NULL):NULL;
+    settings_init(&app.config,app.config_path);
     model_init(&app);
     if (reveal_file&&files&&*files) reveal(&app,g_strv_length(files),(const char *const *)files,properties);
     else {
         const char *location=app.pick.location?app.pick.location:folder?folder:app.config.home;
         model_load(&app,location,TRUE);
     }
-    int rc=host_run(&app,app.pick.mode==BROWSE&&!new_window);
+    int rc=host_run(&app,app.pick.mode==BROWSE);
     app.quitting=TRUE;
     if (app.pick.mode!=BROWSE&&!rc) {pick_result(&app);rc=app.result;}
     model_clear(&app);

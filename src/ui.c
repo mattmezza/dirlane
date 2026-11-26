@@ -9,24 +9,24 @@
 #include <sys/stat.h>
 
 typedef enum {
-    BUTTON, LOCATE, SEARCHBOX, FAVORITE, FAVORITES, PLACE, EXPAND, MOUNT, FILE_ROW,
-    HEADER, RESIZE, HSCROLL, SCROLL, BULK_SCROLL, EDIT, TOGGLE_SIDEBAR, VIEW_MENU, SORT_MENU,
+    BUTTON, LOCATE, FAVORITE, FAVORITES, PLACE, EXPAND, MOUNT, FILE_ROW,
+    HEADER, RESIZE, RESIZE_PANEL, HSCROLL, SCROLL, BULK_SCROLL, EDIT, TOGGLE_SIDEBAR, VIEW_MENU,
     INSPECT_TAB, MENU_ITEM, MENU_FILTER, MENU_CHOICE, BUTTON_ACCEPT, BUTTON_CANCEL,
     SAVE_FIELD, BULK_PROP, BULK_ROW, BULK_APPLY, BULK_TOGGLE, JOB_CANCEL,
-    CONFLICT, DIALOG_CANCEL
+    CONFLICT, DIALOG_CANCEL, EMPTY_TRASH, DELETE_TRASH, INSPECT_OPEN_WITH, ZOOM_SLIDER
 } HitKind;
 
 typedef struct {
     cui_rect bounds;
     HitKind kind;
     int data;
-    const char *tip;
+    const char *tip, *path;
 } Hit;
 
 typedef enum {
-    MENU_ACTION, MENU_OPEN, MENU_WITH, MENU_APP, MENU_CHOOSE_APP, MENU_REVEAL, MENU_ADD_FAVORITE,
+    MENU_ACTION, MENU_OPEN, MENU_WITH, MENU_APP, MENU_OTHER_APPS, MENU_ADD_FAVORITE,
     MENU_REMOVE_FAVORITE, MENU_RENAME_FAVORITE, MENU_HERE, MENU_EXTRACT_TO, MENU_RESTORE, MENU_UNMOUNT,
-    MENU_SORT_BY, MENU_CHOOSE_FILTER, MENU_CHOOSE_CHOICE
+    MENU_SORT_BY, MENU_SORT_DIRECTION, MENU_CHOOSE_FILTER, MENU_CHOOSE_CHOICE, MENU_DELETE_TRASH, MENU_AUTO_INSPECTOR
 } MenuKind;
 
 typedef struct {
@@ -59,16 +59,19 @@ struct Ui {
     char edit_buffer[8192];
     guint64 ids;
     unsigned thumbs_pending, layer;
-    int width, height, px, py, mx, my, menu_at, enter_x, enter_y, down_row, down_x, down_y;
-    int list_x, list_y, list_w, list_h, side_w, row_h, columns, rows_on_page, list_max;
+    int width, height, px, py, mx, my, menu_at, menu_scroll, menu_rows, down_x, down_y;
+    int list_x, list_y, list_w, list_h, side_w, inspect_w, row_h, columns, rows_on_page, list_max;
+    int content_bottom, zoom_x, zoom_w, bulk_top, bulk_height;
     int tree_max, resize_col, resize_width, resize_x, offset_x, max_x, bulk_y, bulk_max, bulk_prop;
+    int resize_panel;
     int edit_left, edit_offset;
     float edit_size;
     unsigned long pressed_at;
     gint64 entered_at, menu_open_at;
     float menu_alpha;
-    char *last_click, *visibility_cursor;
-    gboolean pointer_drag, page_drag, dragging, closing, draw_all, menu_block, tip_ready, after_scroll;
+    char *last_click, *visibility_cursor, *layout_path, *favorite_drag, *down_file;
+    gboolean pointer_drag, page_drag, dragging, closing, draw_all, menu_block, tip_ready;
+    gboolean favorite_moved, zoom_drag, edit_drag;
 };
 
 static cui_color col(Ui *u, Color c)
@@ -121,11 +124,17 @@ static void outline(Ui *u, cui_rect b, cui_color background, cui_color border, i
     cui_end_box(u->r.cui);
 }
 
-static void hit(Ui *u, cui_rect bounds, HitKind kind, int data, const char *tip)
+static void path_hit(Ui *u, cui_rect bounds, HitKind kind, int data, const char *tip, const char *path)
 {
     if (bounds.w < 1 || bounds.h < 1) return;
-    Hit region = {bounds, kind, data, tip ? g_string_chunk_insert_const(u->strings, tip) : NULL};
+    Hit region = {bounds, kind, data, tip ? g_string_chunk_insert_const(u->strings, tip) : NULL,
+                  path ? g_string_chunk_insert_const(u->strings, path) : NULL};
     g_array_append_val(u->hits, region);
+}
+
+static void hit(Ui *u, cui_rect bounds, HitKind kind, int data, const char *tip)
+{
+    path_hit(u,bounds,kind,data,tip,NULL);
 }
 
 static Hit *at(Ui *u, int x, int y)
@@ -255,6 +264,7 @@ static void edit_changed(Ui *u)
 {
     App *a = u->app;
     cui_str text = cui_edit_get_text(u->edit);
+    if (!strcmp(a->edit,text.data?text.data:"")) return;
     g_strlcpy(a->edit,text.data ? text.data : "",sizeof a->edit);
     if (a->field == SEARCH) {
         g_free(a->query);
@@ -295,9 +305,10 @@ static void toolbar(Ui *u)
     }
     if (a->config.up_button) { icon_button(u,x,y,I_ARROW_UP,BUTTON,ACT_UP,"Parent folder",a->location&&strcmp(a->location,"/"),FALSE); x+=34; }
     if (a->config.home_button) { icon_button(u,x,y,I_HOME,BUTTON,ACT_HOME,"Home",TRUE,FALSE); x+=34; }
-    icon_button(u,x,y,I_ARROW_PATH,BUTTON,ACT_REFRESH,"Refresh",TRUE,FALSE); x+=39;
+    if (a->config.refresh_button) { icon_button(u,x,y,I_ARROW_PATH,BUTTON,ACT_REFRESH,"Refresh",TRUE,FALSE); x+=34; }
+    x+=5;
     int w = u->width - 14;
-    w-=34; icon_button(u,w,y,I_INFORMATION_CIRCLE,BUTTON,ACT_INFO,"Inspector",TRUE,a->inspector);
+    w-=34; icon_button(u,w,y,I_INFORMATION_CIRCLE,BUTTON,ACT_INFO,"Inspector",TRUE,app_show_inspector(a));
     w-=34; icon_button(u,w,y,a->view==ICONS?I_SQUARES_2X2:(a->view==COMPACT?I_VIEW_COLUMNS:I_LIST_BULLET),
                       VIEW_MENU,0,"View options…",TRUE,FALSE);
     w-=34; icon_button(u,w,y,I_MAGNIFYING_GLASS,BUTTON,ACT_SEARCH,"Search…",TRUE,a->field==SEARCH || (a->query && *a->query));
@@ -306,6 +317,10 @@ static void toolbar(Ui *u)
     }
     if (a->config.new_button || a->pick.mode == EXTRACT_FOLDER || a->pick.mode == SAVE_FILE || a->pick.mode == OPEN_FOLDER) {
         w-=34; icon_button(u,w,y,I_FOLDER_PLUS,BUTTON,ACT_NEW,"New folder…",a->location&&strcmp(a->location,TRASH),FALSE);
+    }
+    if (a->pick.mode==BROWSE && !g_strcmp0(a->location,TRASH)) {
+        w-=122;
+        text_button(u,rect(w,y,115,32),"Empty Trash…",EMPTY_TRASH,0,FALSE,a->entries->len&&!a->busy&&!a->job);
     }
     w-=7;
     cui_rect b = rect(x,y,w-x,32);
@@ -361,7 +376,9 @@ static void sidebar(Ui *u, int top, int bottom)
         int id=!strcmp(p->path,TRASH)?I_TRASH:!strcmp(p->path,a->config.home)?I_HOME:I_STAR;
         icon(u,16,y+5,17,id,col(u,chosen?ACCENT:MUTED));
         label_flags(u,rect(42,y,w-58,27),p->label,13,col(u,chosen?ACCENT:TEXT),FALSE,chosen,FALSE);
-        hit(u,row,FAVORITE,i,p->label);
+        if (u->favorite_moved && contains(row,u->px,u->py) && strcmp(u->favorite_drag,p->path))
+            paint(u,rect(12,u->py<y+14?y:y+26,w-24,2),col(u,ACCENT),1);
+        path_hit(u,row,FAVORITE,i,p->label,p->path);
     }
     if (!a->favorites->len && y>=top && y+26<bottom) {
         label(u,rect(17,y,w-34,26),"Drop a folder here",12,col(u,MUTED));
@@ -556,24 +573,13 @@ static void header(Ui *u, int x, int y, int w)
     paint(u, rect(x, y + 33, w, 1), col(u, LINE), 0);
 }
 
-static int path_index(App *a, const char *path)
-{
-    if (path) {
-        for (guint i=0;i<a->visible->len;++i) {
-            Entry *e=a->visible->pdata[i];
-            if (!strcmp(e->path,path)) return i;
-        }
-    }
-    return -1;
-}
-
 static void ensure_visible(Ui *u, int capacity)
 {
     App *a=u->app;
     if (g_strcmp0(a->cursor,u->visibility_cursor)) {
         g_free(u->visibility_cursor);
         u->visibility_cursor=g_strdup(a->cursor);
-        int n=path_index(a,a->cursor);
+        int n=model_index(a,a->cursor);
         if (n>=0) {
             int count=a->view==ICONS?u->columns:1;
             int target=a->view==ICONS?n/count:(a->view==COMPACT?n/u->rows_on_page:n);
@@ -603,9 +609,12 @@ static void listing(Ui *u, int x, int y, int width, int bottom)
     App *a=u->app;
     int itemfont=round(a->config.font_size*a->zoom/100.0);
     int numfont=round(a->config.mono_size*a->zoom/100.0);
+    int glyph_size=MAX(14,(int)round(itemfont*1.22));
+    int caption=MAX(27,itemfont+9);
     int room=MAX(1,width-9);
     gboolean details=a->view==DETAILS, compact=a->view==COMPACT;
     int colw=compact?MAX(175,a->zoom*2+39):MAX(86,a->zoom+22);
+    u->max_x=0;
     if (details) {
         int sum=0;
         for (int i=0;i<a->config.column_count;++i) sum+=width_of(u,a->config.columns[i]);
@@ -617,9 +626,12 @@ static void listing(Ui *u, int x, int y, int width, int bottom)
     }
     int h=MAX(0,bottom-y);
     u->list_x=x; u->list_y=y; u->list_h=h; u->list_w=width;
-    u->row_h=compact||details?MAX(21,round(a->zoom*.30)):MAX(76,a->zoom+15);
+    u->row_h=compact||details?MAX(MAX(21,round(a->zoom*.30)),glyph_size+9):
+                              MAX(MAX(76,a->zoom+15),caption+45);
+    int old_rows=u->rows_on_page,old_columns=u->columns;
     u->rows_on_page=MAX(1,h/u->row_h);
     u->columns=details?1:MAX(1,room/colw);
+    if (old_rows!=u->rows_on_page||old_columns!=u->columns) g_clear_pointer(&u->visibility_cursor,g_free);
     if (!details) colw=room/u->columns;
     int count=(int)a->visible->len;
     int units=details?count:compact?(count+u->rows_on_page-1)/u->rows_on_page:(count+u->columns-1)/u->columns;
@@ -644,7 +656,7 @@ static void listing(Ui *u, int x, int y, int width, int bottom)
             if (selected && details) paint(u,rect(tx,ty,2,b.h),col(u,ACCENT),0);
             gboolean inline_edit=(a->field==RENAME || a->field==NEW_FOLDER) && !g_strcmp0(e->path,a->field_path);
             int fi=entry_icon(e);
-            hit(u,b,FILE_ROW,n,e->label);
+            path_hit(u,b,FILE_ROW,n,e->label,e->path);
             if (details) {
                 int nx=tx-u->offset_x;
                 for (int i=0;i<a->config.column_count;++i) {
@@ -653,11 +665,11 @@ static void listing(Ui *u, int x, int y, int width, int bottom)
                     int left=MAX(sx,tx);
                     if (ex-left>7) {
                         gboolean numeric=c==SIZE||c==MODIFIED||c==CREATED||c==PERMISSIONS;
-                        if (c==NAME&&sx+10>=tx) {
-                            int is=MAX(14,round(itemfont*1.22));
+                        int is=MIN(glyph_size,tw-16);
+                        if (c==NAME&&sx+10>=tx&&sx+10+is<=ex) {
                             icon(u,sx+10,ty+(b.h-is)/2,is,fi,icon_color(u,fi));
                         }
-                        int start=c==NAME?MAX(tx+1,nx+34):MAX(tx+1,nx+10);
+                        int start=MAX(tx+1,nx+(c==NAME?18+is:10));
                         cui_rect cell=rect(start,ty,ex-start-8,b.h);
                         if (c==NAME&&inline_edit) edit_display(u,rect(start-3,ty+2,ex-start-3,b.h-4),itemfont,NULL);
                         else {
@@ -670,17 +682,19 @@ static void listing(Ui *u, int x, int y, int width, int bottom)
                     nx+=tw;
                 }
             } else if (compact) {
-                int size=MAX(14,round(itemfont*1.22));
-                icon(u,tx+9,ty+(b.h-size)/2+2,size,fi,icon_color(u,fi));
-                if (inline_edit) edit_display(u,rect(tx+32,ty+2,colw-39,b.h-2),itemfont,NULL);
-                else label(u,rect(tx+33,ty,colw-40,u->row_h),e->label,itemfont,col(u,TEXT));
+                int start=tx+9+glyph_size+8;
+                int available=tx+colw-start-8;
+                icon(u,tx+9,ty+(u->row_h-glyph_size)/2,glyph_size,fi,icon_color(u,fi));
+                if (inline_edit) edit_display(u,rect(start-4,ty+3,available+4,u->row_h-6),itemfont,NULL);
+                else label(u,rect(start,ty,available,u->row_h),e->label,itemfont,col(u,TEXT));
             } else {
-                int glyph=CLAMP(a->zoom*49/100,30,98), image_height=MAX(25,b.h-36);
+                int image_height=MAX(25,(int)b.h-caption-9);
+                int glyph=MIN(image_height,CLAMP(a->zoom*49/100,30,98));
                 Thumbnail *thumb=a->thumbs?preview(u,e):NULL;
                 if (thumb) image_at(u,thumb,rect(tx+7,ty+6,colw-14,image_height));
                 else centered_icon(u,rect(tx,ty+3,colw,image_height),glyph,fi,icon_color(u,fi));
-                if (inline_edit) edit_display(u,rect(tx+7,ty+b.h-26,colw-14,27),itemfont,NULL);
-                else label_flags(u,rect(tx+6,ty+b.h-28,colw-12,27),e->label,itemfont,col(u,TEXT),FALSE,FALSE,TRUE);
+                if (inline_edit) edit_display(u,rect(tx+7,ty+b.h-caption,colw-14,caption),itemfont,NULL);
+                else label_flags(u,rect(tx+6,ty+b.h-caption-2,colw-12,caption),e->label,itemfont,col(u,TEXT),FALSE,FALSE,TRUE);
             }
         }
     }
@@ -708,23 +722,29 @@ static void inspector(Ui *u, int x, int y, int w, int bottom)
     paint(u,rect(x,y,1,bottom-y),col(u,LINE),0);
     text_button(u,rect(x+13,y+12,(w-33)/2,30),"Details",INSPECT_TAB,0,a->inspector_tab==0,TRUE);
     text_button(u,rect(x+20+(w-33)/2,y+12,(w-33)/2,30),"Preview",INSPECT_TAB,1,a->inspector_tab==1,TRUE);
-    Entry *e=model_cursor(a);
+    Entry *e=model_single_selection(a);
     if (!e) {
-        label_flags(u,rect(x+8,y+60,w-16,28),"Select an item",13,col(u,MUTED),FALSE,FALSE,TRUE);
+        label_flags(u,rect(x+8,y+60,w-16,28),
+                    g_hash_table_size(a->selected)>1?"Select a single item":"Select an item",
+                    13,col(u,MUTED),FALSE,FALSE,TRUE);
         return;
     }
     y+=62;
     Thumbnail *thumb=a->inspector_tab==1?preview(u,e):NULL;
-    if (thumb) image_at(u,thumb,rect(x+12,y,w-24,MIN(w,bottom-y-70)));
+    int image_height=CLAMP(bottom-y-120,30,w);
+    if (thumb) image_at(u,thumb,rect(x+12,y,w-24,image_height));
     else {
         int id=entry_icon(e);
         centered_icon(u,rect(x,y,w,48),38,id,icon_color(u,id));
     }
-    y+=thumb?MIN(w,bottom-y-70)+8:50;
+    y+=thumb?image_height+8:50;
     label_flags(u,rect(x+12,y,w-24,30),e->label,15,col(u,TEXT),FALSE,TRUE,TRUE);
     y+=37;
     if (a->inspector_tab==1) {
-        text_button(u,rect(x+14,y,w-28,31),"Open in View",BUTTON,ACT_PREVIEW,FALSE,TRUE);
+        if (!e->directory) {
+            text_button(u,rect(x+14,y,w-28,31),"Open in View",BUTTON,ACT_PREVIEW,TRUE,TRUE);
+            text_button(u,rect(x+14,y+38,w-28,31),"Open in…",INSPECT_OPEN_WITH,0,FALSE,TRUE);
+        }
         return;
     }
     for (int c=SIZE;c<COLUMN_COUNT&&y+45<bottom;++c) {
@@ -806,6 +826,46 @@ static int bottom_bar(Ui *u)
     paint(u,rect(0,bottom,u->width,1),col(u,LINE),0);
     icon(u,11,bottom+8,17,I_BARS_3_BOTTOM_LEFT,col(u,MUTED));
     hit(u,rect(4,bottom+2,30,28),TOGGLE_SIDEBAR,0,"Show or hide sidebar");
+    char zoom_label[16];
+    g_snprintf(zoom_label,sizeof zoom_label,"%d%%",a->zoom);
+    int reset=u->width-59;
+    text_button(u,rect(reset,bottom+4,49,24),g_string_chunk_insert(u->strings,zoom_label),
+                BUTTON,ACT_ZOOM_RESET,FALSE,TRUE);
+    hit(u,rect(reset,bottom+4,49,24),BUTTON,ACT_ZOOM_RESET,"Reset zoom");
+    u->zoom_w=u->width>=630?106:77;
+    u->zoom_x=reset-u->zoom_w-13;
+    int center=bottom+16;
+    int thumb=u->zoom_x+(a->zoom-60)*u->zoom_w/140;
+    paint(u,rect(u->zoom_x,center-2,u->zoom_w,4),col(u,LINE),2);
+    paint(u,rect(u->zoom_x,center-2,thumb-u->zoom_x,4),col(u,ACCENT),2);
+    paint(u,rect(thumb-5,center-5,10,10),col(u,ACCENT),5);
+    cui_rect slider=rect(u->zoom_x-7,bottom+3,u->zoom_w+14,26);
+    box(u,slider,(cui_box){0});
+    cui_interact(u->r.cui,u->ids,CUI_ROLE_SLIDER,cui_string("Zoom"),FALSE,FALSE,0);
+    cui_end_box(u->r.cui);
+    hit(u,slider,ZOOM_SLIDER,0,"Zoom");
+
+    guint selected=g_hash_table_size(a->selected);
+    char *size=format_size(&a->config,selected?model_selected_bytes(a):a->visible_bytes);
+    char *space=a->free_known?format_size(&a->config,a->free_bytes):NULL;
+    char *summary=selected?g_strdup_printf("%u selected  ·  %s",selected,size):
+        g_strdup_printf("%u %s  ·  %s",a->visible->len,a->visible->len==1?"item":"items",size);
+    char *free_space=space?g_strdup_printf("%s free",space):g_strdup("Free space unavailable");
+    int status_width=u->zoom_x-60;
+    int free_width=MIN((int)renderer_measure(&u->r,free_space,11,TRUE)+3,status_width/2);
+    mono(u,rect(40,bottom,status_width-free_width-8,32),summary,11,col(u,selected?ACCENT:MUTED));
+    mono(u,rect(40+status_width-free_width,bottom,free_width,32),free_space,11,col(u,MUTED));
+    g_free(size); g_free(space); g_free(summary); g_free(free_space);
+    return bottom;
+}
+
+static void operation_notice(Ui *u, int bottom)
+{
+    App *a=u->app;
+    if (!a->job && (!a->notice || !a->notice_until)) return;
+    int x=12,y=bottom-44;
+    int w=MIN(u->width-24,680);
+    u->layer=1;
     if (a->job) {
         Job *job=a->job;
         g_mutex_lock(&job->lock);
@@ -814,33 +874,31 @@ static int bottom_bar(Ui *u)
         char *amount=format_size(&a->config,job->bytes);
         char *note=g_strdup_printf("%u / %u  ·  %s  ·  %s",done,total,amount,job->current?job->current:"Preparing…");
         g_mutex_unlock(&job->lock);
-        paint(u,rect(40,bottom+10,64,11),col(u,SURFACE),3);
-        paint(u,rect(40,bottom+10,total?64*done/total:0,11),col(u,ACCENT),3);
-        mono(u,rect(117,bottom,u->width-228,32),note,11,col(u,TEXT));
-        text_button(u,rect(u->width-84,bottom+3,73,26),"Cancel",JOB_CANCEL,0,FALSE,TRUE);
+        outline(u,rect(x,y,w,36),col(u,SIDEBAR),col(u,LINE),a->config.radius);
+        paint(u,rect(x+12,y+14,64,8),col(u,LINE),3);
+        paint(u,rect(x+12,y+14,total?64*done/total:0,8),col(u,ACCENT),3);
+        mono(u,rect(x+87,y,w-176,36),note,11,col(u,TEXT));
+        text_button(u,rect(x+w-77,y+5,69,26),"Cancel",JOB_CANCEL,0,FALSE,TRUE);
         g_free(amount); g_free(note);
-    } else if (a->notice) {
-        label(u,rect(40,bottom,u->width-57,32),a->notice,12,col(u,ACCENT));
     } else {
-        char *size=format_size(&a->config,a->visible_bytes);
-        char *space=a->free_known?format_size(&a->config,a->free_bytes):g_strdup("—");
-        char *left=g_strdup_printf("%u %s  ·  %s",a->visible->len,a->visible->len==1?"item":"items",size);
-        char *right=g_strdup_printf("%s free",space);
-        guint selected=g_hash_table_size(a->selected);
-        char *sel=selected?g_strdup_printf("%u selected",selected):NULL;
-        int rw=renderer_measure(&u->r,right,11,TRUE)+8;
-        mono(u,rect(40,bottom,240,32),left,11,col(u,MUTED));
-        mono(u,rect(u->width-rw-11,bottom,rw,32),right,11,col(u,MUTED));
-        if (sel && u->width>530) mono(u,rect(278,bottom,140,32),sel,11,col(u,ACCENT));
-        g_free(size); g_free(space); g_free(left); g_free(right); g_free(sel);
+        w=MIN(w,(int)renderer_measure(&u->r,a->notice,12,FALSE)+30);
+        outline(u,rect(x,y,w,36),col(u,SIDEBAR),col(u,LINE),a->config.radius);
+        label(u,rect(x+13,y,w-26,36),a->notice,12,col(u,ACCENT));
     }
-    return bottom;
+    u->layer=0;
 }
 
-static void bulk_screen(Ui *u, int top, int bottom)
+static void bulk_modal(Ui *u)
 {
     App *a=u->app;
-    const int x=22,w=u->width-44;
+    int modal_w=MIN(1000,u->width-28);
+    int modal_h=MIN(MIN(660,u->height-26),MAX(400,246+(int)MIN(a->bulk->len,20)*30));
+    int left=(u->width-modal_w)/2, top=(u->height-modal_h)/2;
+    int x=left+18,w=modal_w-36,bottom=top+modal_h;
+    u->layer=3;
+    g_array_set_size(u->hits,0);
+    paint(u,rect(0,0,u->width,u->height),(cui_color){5,3,4,145},0);
+    outline(u,rect(left,top,modal_w,modal_h),col(u,SIDEBAR),col(u,LINE),a->config.radius+3);
     char *title=g_strdup_printf("Rename %u items",a->bulk->len);
     label_flags(u,rect(x,top+10,w,31),title,20,col(u,TEXT),FALSE,TRUE,FALSE);
     g_free(title);
@@ -860,20 +918,23 @@ static void bulk_screen(Ui *u, int top, int bottom)
         }
     }
     for (int i=2;i<5;++i) g_free(values[i]);
-    text_button(u,rect(x,top+114,94,28),"Before",BULK_TOGGLE,0,a->bulk_before,TRUE);
-    text_button(u,rect(x+102,top+114,94,28),"After",BULK_TOGGLE,1,a->bulk_after,TRUE);
-    text_button(u,rect(x+204,top+114,123,28),"Keep extension",BULK_TOGGLE,2,a->bulk_keep_ext,TRUE);
-    text_button(u,rect(x+335,top+114,105,28),"Randomize",BULK_TOGGLE,3,FALSE,a->bulk_random>0);
+    int toggle=(MIN(w,440)-24)/4;
+    text_button(u,rect(x,top+114,toggle-7,28),"Before",BULK_TOGGLE,0,a->bulk_before,TRUE);
+    text_button(u,rect(x+toggle,top+114,toggle-7,28),"After",BULK_TOGGLE,1,a->bulk_after,TRUE);
+    text_button(u,rect(x+toggle*2,top+114,toggle+17,28),"Keep extension",BULK_TOGGLE,2,a->bulk_keep_ext,TRUE);
+    text_button(u,rect(x+toggle*3+24,top+114,toggle-7,28),"Randomize",BULK_TOGGLE,3,FALSE,a->bulk_random>0);
     int y=top+158;
     heading(u,x+8,y,w/2,"ORIGINAL");
     heading(u,x+8+w/2,y,w/2,"NEW NAME");
     y+=27;
-    int rows=MAX(0,(bottom-y-54)/30);
+    u->bulk_top=y;
+    u->bulk_height=MAX(0,bottom-y-56);
+    int rows=u->bulk_height/30;
     u->bulk_max=MAX(0,(int)a->bulk->len-rows);
     u->bulk_y=CLAMP(u->bulk_y,0,u->bulk_max);
     for (int i=u->bulk_y;i<(int)a->bulk->len&&i<u->bulk_y+rows;++i,y+=30) {
         Rename *r=a->bulk->pdata[i];
-        if (i%2==0) paint(u,rect(x,y,w,29),col(u,SIDEBAR),a->config.radius);
+        if (i%2==0) paint(u,rect(x,y,w,29),col(u,SURFACE),a->config.radius);
         label(u,rect(x+8,y,w/2-13,29),r->source_name,13,col(u,MUTED));
         cui_rect b=rect(x+w/2,y,w/2-14,29);
         if (a->field==BULK_EDIT&&a->bulk_edit==i) edit_display(u,b,13,NULL);
@@ -884,14 +945,15 @@ static void bulk_screen(Ui *u, int top, int bottom)
             hit(u,b,BULK_ROW,i,"Edit planned name…");
         }
     }
-    scrollbar(u,u->width-19,top+185,MAX(0,bottom-top-239),u->bulk_y,u->bulk_max,BULK_SCROLL,rows);
+    scrollbar(u,x+w-9,u->bulk_top,u->bulk_height,u->bulk_y,u->bulk_max,BULK_SCROLL,rows);
     gboolean ready=TRUE;
     for (guint i=0;i<a->bulk->len;++i) {
         Rename *r=a->bulk->pdata[i];
         if (r->problem) ready=FALSE;
     }
-    text_button(u,rect(u->width-234,bottom-43,100,32),"Cancel",DIALOG_CANCEL,1,FALSE,TRUE);
-    text_button(u,rect(u->width-125,bottom-43,104,32),"Rename",BULK_APPLY,0,TRUE,ready);
+    text_button(u,rect(x+w-213,bottom-47,100,32),"Cancel",DIALOG_CANCEL,1,FALSE,TRUE);
+    text_button(u,rect(x+w-104,bottom-47,104,32),"Rename",BULK_APPLY,0,TRUE,ready);
+    u->layer=0;
 }
 
 static void menu_free(gpointer data)
@@ -916,6 +978,7 @@ static void menu_begin(Ui *u, int x, int y)
     g_ptr_array_set_size(u->menu,0);
     u->mx=x; u->my=y;
     u->menu_at=-1;
+    u->menu_scroll=0;
     u->menu_open_at=g_get_monotonic_time();
     u->app->dirty=TRUE;
 }
@@ -929,10 +992,34 @@ static void view_menu(Ui *u, int x, int y)
     menu_add(u,MENU_ACTION,"Compact",ACT_COMPACT,a->view==COMPACT);
     menu_add(u,MENU_ACTION,"Show hidden files",ACT_HIDDEN,a->hidden);
     menu_add(u,MENU_ACTION,"Show thumbnails",ACT_THUMBS,a->thumbs);
-    menu_add(u,MENU_ACTION,"Zoom in",ACT_ZOOM_IN,FALSE);
-    menu_add(u,MENU_ACTION,"Zoom out",ACT_ZOOM_OUT,FALSE);
-    menu_add(u,MENU_ACTION,"Reset zoom",ACT_ZOOM_RESET,FALSE);
     menu_add(u,MENU_SORT_BY,"Sort by…",-1,FALSE);
+    menu_add(u,MENU_AUTO_INSPECTOR,"Automatic inspector",0,a->auto_inspector);
+    if (a->pick.mode==BROWSE) menu_add(u,MENU_ACTION,"New window",ACT_NEW_WINDOW,FALSE);
+}
+
+static gboolean in_listing(Ui *u, int x, int y)
+{
+    return x>=u->side_w && x<u->width-u->inspect_w && y>=54 && y<u->content_bottom;
+}
+
+static gboolean selection_is_archives(App *a)
+{
+    guint remaining=g_hash_table_size(a->selected);
+    if (!remaining) return FALSE;
+    for (guint i=0;remaining&&i<a->visible->len;++i) {
+        Entry *e=a->visible->pdata[i];
+        if (!g_hash_table_contains(a->selected,e->path)) continue;
+        if (e->directory||!archive_supported(e->name)) return FALSE;
+        --remaining;
+    }
+    return !remaining;
+}
+
+static void sort_menu(Ui *u)
+{
+    App *a=u->app;
+    for (int c=0;c<COLUMN_COUNT;++c) menu_add(u,MENU_SORT_BY,column_labels[c],c,(int)a->sort==c);
+    menu_add(u,MENU_SORT_DIRECTION,"Descending",0,a->descending);
 }
 
 static void context(Ui *u, Hit *item, int x, int y)
@@ -940,47 +1027,79 @@ static void context(Ui *u, Hit *item, int x, int y)
     App *a=u->app;
     menu_begin(u,x,y);
     if (item && item->kind==FAVORITE) {
-        menu_add(u,MENU_RENAME_FAVORITE,"Rename favorite…",item->data,FALSE);
-        menu_add(u,MENU_REMOVE_FAVORITE,"Remove favorite",item->data,FALSE);
+        menu_add(u,MENU_RENAME_FAVORITE,"Rename favorite…",0,FALSE)->key=g_strdup(item->path);
+        menu_add(u,MENU_REMOVE_FAVORITE,"Remove favorite",0,FALSE)->key=g_strdup(item->path);
     } else if (item&&(item->kind==PLACE||item->kind==MOUNT||item->kind==EXPAND)) {
         Place *p=a->places->pdata[item->data];
         if (p->path) menu_add(u,MENU_ADD_FAVORITE,"Add to favorites",item->data,FALSE);
         if (p->mount&&p->device) menu_add(u,MENU_UNMOUNT,p->path?"Unmount":"Mount",item->data,FALSE);
     } else if (item&&item->kind==FILE_ROW) {
-        Entry *e=a->visible->pdata[item->data];
-        if (!g_hash_table_contains(a->selected,e->path)) model_select(a,item->data,FALSE,FALSE);
+        int row=model_index(a,item->path);
+        if (row<0) return;
+        Entry *e=a->visible->pdata[row];
+        if (!g_hash_table_contains(a->selected,e->path)) model_select(a,row,FALSE,FALSE);
+        gboolean single=g_hash_table_size(a->selected)==1;
         if (!g_strcmp0(a->location,TRASH)) {
-            menu_add(u,MENU_RESTORE,"Restore",0,FALSE);
-            menu_add(u,MENU_ACTION,"Inspector",ACT_INFO,a->inspector);
+            if (a->pick.mode==BROWSE) {
+                menu_add(u,MENU_RESTORE,"Restore",0,FALSE);
+                menu_add(u,MENU_DELETE_TRASH,"Delete permanently…",0,FALSE);
+            }
+            if (single) menu_add(u,MENU_ACTION,"Inspector",ACT_INFO,app_show_inspector(a));
             return;
         }
-        menu_add(u,MENU_OPEN,e->directory?"Open folder":"Open",0,FALSE);
-        if (!e->directory && a->pick.mode==BROWSE) {
-            menu_add(u,MENU_WITH,"Open with…",0,FALSE);
+        if (single) menu_add(u,MENU_OPEN,e->directory?"Open folder":"Open",0,FALSE);
+        if (single && !e->directory && a->pick.mode==BROWSE) {
+            menu_add(u,MENU_WITH,"Open with…",0,FALSE)->key=g_strdup(e->path);
             menu_add(u,MENU_ACTION,"Preview",ACT_PREVIEW,FALSE);
         }
-        menu_add(u,MENU_ACTION,g_hash_table_size(a->selected)>1?"Bulk rename…":"Rename…",ACT_RENAME,FALSE);
+        menu_add(u,MENU_ACTION,single?"Rename…":"Bulk rename…",ACT_RENAME,FALSE);
         if (a->pick.mode==BROWSE) {
             menu_add(u,MENU_ACTION,"Cut",ACT_CUT,FALSE);
             menu_add(u,MENU_ACTION,"Copy",ACT_COPY,FALSE);
         }
         menu_add(u,MENU_ACTION,"Copy path",ACT_COPY_PATH,FALSE);
-        if (e->directory) menu_add(u,MENU_ADD_FAVORITE,"Add to favorites",-1,FALSE);
-        if (!e->directory && archive_supported(e->name) && a->pick.mode==BROWSE) {
+        if (single && e->directory) menu_add(u,MENU_ADD_FAVORITE,"Add to favorites",-1,FALSE);
+        if (a->pick.mode==BROWSE && selection_is_archives(a)) {
             menu_add(u,MENU_HERE,"Extract here",0,FALSE);
             menu_add(u,MENU_EXTRACT_TO,"Extract in folder…",0,FALSE);
         }
         if (a->pick.mode==BROWSE) menu_add(u,MENU_ACTION,"Move to Trash",ACT_TRASH,FALSE);
-        menu_add(u,MENU_ACTION,"Inspector",ACT_INFO,a->inspector);
+        if (single) menu_add(u,MENU_ACTION,"Inspector",ACT_INFO,app_show_inspector(a));
     } else if (item && (item->kind==HEADER || item->kind==RESIZE)) {
-        for (int c=0;c<COLUMN_COUNT;++c) menu_add(u,MENU_SORT_BY,column_labels[c],c,(int)a->sort==c);
-    } else if (x>=u->side_w && a->location && strcmp(a->location,TRASH)) {
-        menu_add(u,MENU_ACTION,"New folder…",ACT_NEW,FALSE);
-        if (a->pick.mode==BROWSE) menu_add(u,MENU_ACTION,"Paste",ACT_PASTE,FALSE);
-        menu_add(u,MENU_ADD_FAVORITE,"Add this folder to favorites",-2,FALSE);
-        menu_add(u,MENU_ACTION,"Open in terminal",ACT_TERMINAL,FALSE);
+        sort_menu(u);
+    } else if (in_listing(u,x,y) && a->location) {
+        if (strcmp(a->location,TRASH)) {
+            menu_add(u,MENU_ACTION,"New folder…",ACT_NEW,FALSE);
+            if (a->pick.mode==BROWSE) menu_add(u,MENU_ACTION,"Paste",ACT_PASTE,FALSE);
+            menu_add(u,MENU_ADD_FAVORITE,"Add this folder to favorites",-2,FALSE);
+            menu_add(u,MENU_ACTION,"Open in terminal",ACT_TERMINAL,FALSE);
+        }
+        menu_add(u,MENU_SORT_BY,"Sort by…",-1,FALSE);
         menu_add(u,MENU_ACTION,"Refresh",ACT_REFRESH,FALSE);
     }
+}
+
+static int compare_apps(gconstpointer left, gconstpointer right)
+{
+    return g_utf8_collate(g_app_info_get_display_name(G_APP_INFO((gpointer)left)),
+                          g_app_info_get_display_name(G_APP_INFO((gpointer)right)));
+}
+
+static void open_with_menu(Ui *u, const Entry *e, int x, int y, gboolean all)
+{
+    menu_begin(u,x,y);
+    GList *apps=all?g_list_sort(g_app_info_get_all(),compare_apps):g_app_info_get_all_for_type(e->content_type);
+    for (GList *it=apps;it;it=it->next) {
+        GAppInfo *info=it->data;
+        if (!g_app_info_should_show(info) ||
+            (all && !g_app_info_supports_files(info) && !g_app_info_supports_uris(info))) continue;
+        MenuItem *item=menu_add(u,MENU_APP,g_app_info_get_display_name(info),0,FALSE);
+        item->handler=g_object_ref(info);
+        item->key=g_strdup(e->path);
+    }
+    g_list_free_full(apps,g_object_unref);
+    if (!all) menu_add(u,MENU_OTHER_APPS,"Other applications…",0,FALSE)->key=g_strdup(e->path);
+    else if (!u->menu->len) model_notice(u->app,"No installed application can open files.");
 }
 
 static void filter_menu(Ui *u, int x, int y)
@@ -1028,7 +1147,9 @@ static void choice_menu(Ui *u, int x, int y, int index)
 static void menu_display(Ui *u)
 {
     if (!u->menu->len) return;
-    int w=232,h=12+(int)u->menu->len*28;
+    u->menu_rows=MIN((int)u->menu->len,MAX(1,(u->height-24)/28));
+    u->menu_scroll=CLAMP(u->menu_scroll,0,(int)u->menu->len-u->menu_rows);
+    int w=232,h=12+u->menu_rows*28;
     int x=CLAMP(u->mx,4,MAX(4,u->width-w-4));
     int y=CLAMP(u->my,4,MAX(4,u->height-h-4));
     u->layer=2;
@@ -1036,14 +1157,19 @@ static void menu_display(Ui *u)
     u->menu_alpha = 1 - (1-t)*(1-t);
     if (t < 1) u->app->dirty = TRUE;
     outline(u,rect(x,y,w,h),col(u,SURFACE),col(u,LINE),u->app->config.radius+2);
-    for (guint i=0;i<u->menu->len;++i) {
+    for (int i=u->menu_scroll;i<u->menu_scroll+u->menu_rows;++i) {
         MenuItem *item=u->menu->pdata[i];
-        cui_rect r=rect(x+6,y+6+(int)i*28,w-12,28);
-        if ((int)i==u->menu_at||contains(r,u->px,u->py))
+        cui_rect r=rect(x+6,y+6+(i-u->menu_scroll)*28,w-12,28);
+        if (i==u->menu_at||contains(r,u->px,u->py))
             paint(u,r,mix(col(u,SURFACE),col(u,ACCENT),.17f),u->app->config.radius);
         if (item->active) icon(u,x+13,r.y+7,15,I_CHECK,col(u,ACCENT));
         label(u,rect(x+35,r.y,w-45,r.h),item->label,13,col(u,TEXT));
         hit(u,r,MENU_ITEM,i,NULL);
+    }
+    if ((int)u->menu->len>u->menu_rows) {
+        int track=h-14, thumb=MAX(16,track*u->menu_rows/(int)u->menu->len);
+        int offset=(track-thumb)*u->menu_scroll/((int)u->menu->len-u->menu_rows);
+        paint(u,rect(x+w-6,y+7+offset,3,thumb),col(u,MUTED),1);
     }
     u->layer=0;
 }
@@ -1051,15 +1177,23 @@ static void menu_display(Ui *u)
 static void confirm_display(Ui *u)
 {
     App *a=u->app;
-    if (!a->deferred && !a->confirm_path && a->field!=FAVORITE_NAME) return;
     u->layer=3;
-    u->menu_block=TRUE;
+    g_array_set_size(u->hits,0);
     paint(u,rect(0,0,u->width,u->height),(cui_color){5,3,4,145},0);
     int w=MIN(u->width-30,462),h=159,x=(u->width-w)/2,y=(u->height-h)/2;
     outline(u,rect(x,y,w,h),col(u,SIDEBAR),col(u,LINE),a->config.radius+3);
-    const char *title=a->confirm_path?"Replace existing file?":a->deferred?"Some names already exist":"Rename favorite";
+    const char *title=a->purge?(a->empty_trash?"Empty Trash?":"Delete permanently?"):
+        a->confirm_path?"Replace existing file?":a->deferred?"Some names already exist":"Rename favorite";
     label_flags(u,rect(x+18,y+13,w-36,29),title,17,col(u,TEXT),FALSE,TRUE,FALSE);
-    if (a->field==FAVORITE_NAME) {
+    if (a->purge) {
+        guint count=a->purge->paths->len;
+        const char *verb=a->empty_trash?"Empty Trash":"Delete";
+        char *message=g_strdup_printf("%u %s will be permanently deleted.",count,count==1?"item":"items");
+        label(u,rect(x+18,y+54,w-36,25),message,13,col(u,MUTED));
+        g_free(message);
+        text_button(u,rect(x+w-128,y+109,110,31),verb,DELETE_TRASH,0,TRUE,TRUE);
+        text_button(u,rect(x+w-226,y+109,90,31),"Cancel",DIALOG_CANCEL,0,FALSE,TRUE);
+    } else if (a->field==FAVORITE_NAME) {
         edit_display(u,rect(x+18,y+52,w-36,32),14,NULL);
         text_button(u,rect(x+w-108,y+109,90,31),"Rename",DIALOG_CANCEL,2,TRUE,TRUE);
         text_button(u,rect(x+w-207,y+109,90,31),"Cancel",DIALOG_CANCEL,0,FALSE,TRUE);
@@ -1083,7 +1217,7 @@ static void tooltip(Ui *u)
 {
     App *a=u->app;
     Hit *h=at(u,u->px,u->py);
-    if (!h || !h->tip || u->menu->len || u->menu_block || u->dragging || !u->tip_ready ||
+    if (!h || !h->tip || u->menu->len || u->menu_block || u->dragging || u->favorite_moved || !u->tip_ready ||
         u->px<0 || u->py<0 || h->kind==FILE_ROW || h->kind==FAVORITE) return;
     int w=CLAMP((int)renderer_measure(&u->r,h->tip,12,FALSE)+17,48,280),x=CLAMP(u->px-10,4,u->width-w-4);
     int y=u->py+16;
@@ -1103,7 +1237,7 @@ Ui *ui_new(App *a, const cui_color *colors)
     u->thumbs=g_hash_table_new_full(g_str_hash,g_str_equal,g_free,cache_free);
     u->strings=g_string_chunk_new(8192);
     u->edit=cui_edit_create((cui_edit_config){.buffer=u->edit_buffer,.capacity=sizeof u->edit_buffer,.history_bytes=262144,.max_history_steps=24});
-    u->resize_col=u->down_row=u->px=u->py=u->bulk_prop=-1;
+    u->resize_col=u->px=u->py=u->bulk_prop=-1;
     if (!renderer_init(&u->r,&a->config,colors)||!u->edit) {
         ui_free(u);
         return NULL;
@@ -1119,7 +1253,38 @@ void ui_free(Ui *u)
     cui_edit_destroy(u->edit);
     g_ptr_array_unref(u->menu); g_array_unref(u->hits);
     g_hash_table_unref(u->thumbs); g_string_chunk_free(u->strings);
-    g_free(u->last_click); g_free(u->visibility_cursor); g_free(u);
+    g_free(u->last_click); g_free(u->visibility_cursor); g_free(u->layout_path);
+    g_free(u->favorite_drag); g_free(u->down_file); g_free(u);
+}
+
+static void panels(Ui *u, int bottom)
+{
+    App *a=u->app;
+    int room=u->width-235;
+    int left=a->sidebar?a->sidebar_width:0, right=app_show_inspector(a)?a->inspector_width:0;
+    if (left&&right&&room<270) left=0;
+    if (left+right>room) {
+        if (left&&right) {
+            left=120+(room-270)*(left-120)/(left+right-270);
+            right=room-left;
+        } else {
+            left=MIN(left,room);
+            right=MIN(right,room);
+        }
+    }
+    u->side_w=left;
+    u->inspect_w=right;
+    sidebar(u,54,bottom);
+    listing(u,left,54,u->width-left-right,bottom);
+    inspector(u,u->width-right,54,right,bottom);
+    for (int side=1;side<=2;++side) {
+        if ((side==1&&!left)||(side==2&&!right)) continue;
+        int edge=side==1?left:u->width-right;
+        cui_rect handle=rect(edge-4,54,8,bottom-54);
+        if (u->resize_panel==side || contains(handle,u->px,u->py))
+            paint(u,rect(edge-1,54,2,bottom-54),col(u,ACCENT),0);
+        hit(u,handle,RESIZE_PANEL,side,side==1?"Resize sidebar":"Resize inspector");
+    }
 }
 
 void ui_draw(Ui *u, cairo_surface_t *surface, int w, int h)
@@ -1132,24 +1297,29 @@ void ui_draw(Ui *u, cairo_surface_t *surface, int w, int h)
         u->draw_all=FALSE;
     }
     u->width=w; u->height=h; u->ids=0;
-    u->menu_block=!!(a->deferred||a->confirm_path||a->field==FAVORITE_NAME);
+    if (g_strcmp0(a->location,u->layout_path)) {
+        g_free(u->layout_path);
+        u->layout_path=g_strdup(a->location);
+        u->offset_x=0;
+        u->resize_col=-1;
+        u->zoom_drag=FALSE;
+    }
+    u->menu_block=!!(a->deferred||a->confirm_path||a->purge||a->field==FAVORITE_NAME);
+    if (u->menu_block || a->bulk) g_ptr_array_set_size(u->menu,0);
     u->tip_ready=g_get_monotonic_time()-u->entered_at>550000;
     g_array_set_size(u->hits,0);
     g_string_chunk_clear(u->strings);
     if (!cui_begin_frame(u->r.cui,w,h,0.016f)) return;
     cui_begin_box(u->r.cui,uid(u),(cui_box){.width=w,.height=h});
-    if (!a->bulk) toolbar(u);
+    toolbar(u);
     int bottom=bottom_bar(u);
-    if (a->bulk) bulk_screen(u,0,bottom);
-    else {
-        u->side_w=a->sidebar&&w>=530?MIN(a->config.sidebar_width,w/3):0;
-        int inspect=a->inspector&&w>=650?MIN(a->config.inspector_width,w/3):0;
-        sidebar(u,54,bottom);
-        listing(u,u->side_w,54,w-u->side_w-inspect,bottom);
-        inspector(u,w-inspect,54,inspect,bottom);
-    }
-    menu_display(u);
-    confirm_display(u);
+    u->content_bottom=bottom;
+    panels(u,bottom);
+    operation_notice(u,bottom);
+    if (a->bulk) bulk_modal(u);
+    else u->bulk_y=0;
+    if (u->menu_block) confirm_display(u);
+    else menu_display(u);
     tooltip(u);
     cui_end_box(u->r.cui);
     renderer_draw(&u->r,surface,cui_end_frame(u->r.cui));
@@ -1161,52 +1331,46 @@ static void menu_click(Ui *u, int index)
     App *a=u->app;
     MenuItem *item=g_ptr_array_steal_index(u->menu,index);
     g_ptr_array_set_size(u->menu,0);
-    Entry *e=model_cursor(a);
+    Entry *e=model_single_selection(a);
     switch (item->kind) {
     case MENU_ACTION: app_action(a,item->data); break;
     case MENU_OPEN: app_open(a,e,TRUE); break;
     case MENU_WITH:
-        if (e) {
-            int x=u->mx,y=u->my;
-            menu_begin(u,x,y);
-            GList *apps=g_app_info_get_all_for_type(e->content_type);
-            for (GList *it=apps;it&&u->menu->len<9;it=it->next) {
-                GAppInfo *info=it->data;
-                if (!g_app_info_should_show(info)) continue;
-                menu_add(u,MENU_APP,g_app_info_get_display_name(info),0,FALSE)->handler=g_object_ref(info);
-            }
-            g_list_free_full(apps,g_object_unref);
-            if (!u->menu->len) model_notice(a,"No installed application handles this type.");
-        }
+    case MENU_OTHER_APPS:
+        if (e&&!g_strcmp0(e->path,item->key)) open_with_menu(u,e,u->mx,u->my,item->kind==MENU_OTHER_APPS);
         break;
-    case MENU_APP: if (e) app_open_with(a,e,item->handler); break;
+    case MENU_APP: if (e&&!g_strcmp0(e->path,item->key)) app_open_with(a,e,item->handler); break;
     case MENU_ADD_FAVORITE:
         if (item->data>=0&&(guint)item->data<a->places->len)
-            model_favorite(a,((Place *)a->places->pdata[item->data])->path,NULL);
-        else if (item->data==-2) model_favorite(a,a->location,NULL);
-        else if (e&&e->directory) model_favorite(a,e->path,NULL);
-        state_favorites(a);
+            state_favorite(a,((Place *)a->places->pdata[item->data])->path,NULL);
+        else if (item->data==-2) state_favorite(a,a->location,NULL);
+        else if (e&&e->directory) state_favorite(a,e->path,NULL);
         break;
-    case MENU_REMOVE_FAVORITE: model_forget_favorite(a,item->data); break;
+    case MENU_REMOVE_FAVORITE: state_remove_favorite(a,item->key); break;
     case MENU_RENAME_FAVORITE:
-        if ((guint)item->data<a->favorites->len) {
-            Place *p=a->favorites->pdata[item->data];
-            app_field(a,FAVORITE_NAME,p->label,p->path);
+        for (guint i=0;i<a->favorites->len;++i) {
+            Place *p=a->favorites->pdata[i];
+            if (!strcmp(p->path,item->key)) { app_field(a,FAVORITE_NAME,p->label,p->path); break; }
         }
         break;
     case MENU_HERE: app_archive(a,a->location,model_selection(a)); break;
     case MENU_EXTRACT_TO: app_extract_to(a); break;
     case MENU_RESTORE: app_restore(a,model_selection(a)); break;
+    case MENU_DELETE_TRASH: app_trash_confirm(a,FALSE); break;
+    case MENU_AUTO_INSPECTOR: app_toggle_auto_inspector(a); break;
     case MENU_UNMOUNT:
         if ((guint)item->data<a->places->len) app_toggle_mount(a,((Place *)a->places->pdata[item->data])->device);
         break;
     case MENU_SORT_BY:
-        if (item->data>=0) model_sort(a,item->data);
+        if (item->data>=0) {
+            if ((Column)item->data!=a->sort) model_sort(a,item->data);
+        }
         else {
             menu_begin(u,u->mx,u->my);
-            for (int c=0;c<COLUMN_COUNT;++c) menu_add(u,MENU_SORT_BY,column_labels[c],c,(int)a->sort==c);
+            sort_menu(u);
         }
         break;
+    case MENU_SORT_DIRECTION: model_sort(a,a->sort); break;
     case MENU_CHOOSE_FILTER:
         a->pick.filter=item->data;
         model_filter(a);
@@ -1220,36 +1384,49 @@ static void menu_click(Ui *u, int index)
     a->dirty=TRUE;
 }
 
+static void adjust_zoom(Ui *u, int x)
+{
+    int zoom=60+(int)round((x-u->zoom_x)*140.0/u->zoom_w);
+    app_set_zoom(u->app,zoom);
+}
+
+static void edit_at(Ui *u, int x, gboolean extend)
+{
+    edit_sync(u);
+    int pos=renderer_hit_text(&u->r,u->app->edit,u->edit_size,x-u->edit_left+u->edit_offset);
+    cui_edit_state s=cui_edit_get_state(u->edit);
+    cui_edit_select_atomic(u->edit,extend?s.anchor:(size_t)pos,pos);
+}
+
 static void click(Ui *u, Hit item, int x, int y, unsigned mods, unsigned long time)
 {
     App *a=u->app;
     Place *place=NULL;
-    if (item.kind==FAVORITE&&(guint)item.data<a->favorites->len) place=a->favorites->pdata[item.data];
     if ((item.kind==PLACE||item.kind==EXPAND||item.kind==MOUNT)&&(guint)item.data<a->places->len)
         place=a->places->pdata[item.data];
     switch (item.kind) {
     case BUTTON: app_action(a,item.data); break;
     case LOCATE: app_action(a,ACT_LOCATION); break;
-    case SEARCHBOX: app_action(a,ACT_SEARCH); break;
     case FAVORITE: case PLACE:
-        if (place&&place->path) {
+        if (item.path||(place&&place->path)) {
             if (a->creating) app_escape(a);
             a->field=NORMAL;
-            model_load(a,place->path,TRUE);
+            model_load(a,item.path?item.path:place->path,TRUE);
         }
         break;
     case FAVORITES:
-        if (a->location&&item.data==1) { model_favorite(a,a->location,NULL); state_favorites(a); }
+        if (a->location&&item.data==1) state_favorite(a,a->location,NULL);
         break;
     case EXPAND: if (place) model_expand(a,place->path); break;
     case MOUNT: if (place) app_toggle_mount(a,place->device); break;
-    case FILE_ROW:
-        if ((guint)item.data<a->visible->len) {
+    case FILE_ROW: {
+        int row=model_index(a,item.path);
+        if (row>=0) {
             if (a->field==RENAME||a->field==NEW_FOLDER) submit_edit(u);
-            Entry *e=a->visible->pdata[item.data];
+            Entry *e=a->visible->pdata[row];
             gboolean toggle=!!(mods&ControlMask), range=!!(mods&ShiftMask);
-            if (!(u->down_row==item.data && u->pointer_drag && !toggle && !range))
-                model_select(a,item.data,toggle,range);
+            if (!(u->pointer_drag && !toggle && !range))
+                model_select(a,row,toggle,range);
             if (!toggle&&!range&&u->last_click&&!strcmp(u->last_click,e->path)&&
                 time-u->pressed_at<=(unsigned)a->config.double_click) {
                 g_clear_pointer(&u->last_click,g_free);
@@ -1261,9 +1438,14 @@ static void click(Ui *u, Hit item, int x, int y, unsigned mods, unsigned long ti
             }
         }
         break;
+    }
     case HEADER: model_sort(a,item.data); break;
     case RESIZE:
         u->resize_col=item.data; u->resize_x=x; u->resize_width=a->column_widths[item.data];
+        break;
+    case RESIZE_PANEL:
+        u->resize_panel=item.data; u->resize_x=x;
+        u->resize_width=item.data==1?u->side_w:u->inspect_w;
         break;
     case SCROLL:
         a->data_scroll=CLAMP((y-u->list_y)*u->list_max/MAX(1,u->list_h-1),0,u->list_max);
@@ -1273,19 +1455,23 @@ static void click(Ui *u, Hit item, int x, int y, unsigned mods, unsigned long ti
         u->offset_x=CLAMP((x-u->list_x)*u->max_x/MAX(1,u->list_w-9),0,u->max_x);
         break;
     case BULK_SCROLL:
-        u->bulk_y=CLAMP((y-185)*u->bulk_max/MAX(1,u->height-271),0,u->bulk_max);
+        u->bulk_y=CLAMP((y-u->bulk_top)*u->bulk_max/MAX(1,u->bulk_height-1),0,u->bulk_max);
         break;
-    case EDIT: {
-        edit_sync(u);
-        int pos=renderer_hit_text(&u->r,a->edit,u->edit_size,x-u->edit_left+u->edit_offset);
-        cui_edit_state s=cui_edit_get_state(u->edit);
-        cui_edit_select(u->edit,mods&ShiftMask?s.anchor:(size_t)pos,pos);
+    case EDIT:
+        edit_at(u,x,mods&ShiftMask);
+        u->edit_drag=TRUE;
+        break;
+    case TOGGLE_SIDEBAR: a->sidebar=!a->sidebar; state_write(a,SAVE_SIDEBAR,NAME); break;
+    case VIEW_MENU: view_menu(u,item.bounds.x,item.bounds.y+item.bounds.h+3); break;
+    case INSPECT_TAB: a->inspector_tab=item.data; break;
+    case INSPECT_OPEN_WITH: {
+        Entry *e=model_single_selection(a);
+        if (e&&!e->directory) open_with_menu(u,e,item.bounds.x,item.bounds.y+item.bounds.h+4,FALSE);
         break;
     }
-    case TOGGLE_SIDEBAR: a->sidebar=!a->sidebar; state_write(a); break;
-    case VIEW_MENU: view_menu(u,item.bounds.x,item.bounds.y+item.bounds.h+3); break;
-    case SORT_MENU: context(u,&item,x,y); break;
-    case INSPECT_TAB: a->inspector_tab=item.data; break;
+    case EMPTY_TRASH: app_trash_confirm(a,TRUE); break;
+    case DELETE_TRASH: app_trash_delete(a); break;
+    case ZOOM_SLIDER: u->zoom_drag=TRUE; adjust_zoom(u,x); break;
     case MENU_ITEM: menu_click(u,item.data); break;
     case MENU_FILTER: filter_menu(u,x,y); break;
     case MENU_CHOICE: choice_menu(u,x,y,item.data); break;
@@ -1293,6 +1479,7 @@ static void click(Ui *u, Hit item, int x, int y, unsigned mods, unsigned long ti
     case BUTTON_CANCEL: app_quit(a,1); break;
     case SAVE_FIELD: app_field(a,SAVE_NAME,a->pick.name,NULL); break;
     case BULK_PROP: {
+        if (a->field==BULK_EDIT) submit_edit(u);
         char *value=NULL;
         if (item.data==0) value=g_strdup(a->bulk_prefix);
         if (item.data==1) value=g_strdup(a->bulk_suffix);
@@ -1304,6 +1491,7 @@ static void click(Ui *u, Hit item, int x, int y, unsigned mods, unsigned long ti
         break;
     }
     case BULK_ROW:
+        if (a->field==BULK_EDIT) submit_edit(u);
         u->bulk_prop=-1;
         a->bulk_edit=item.data;
         app_field(a,BULK_EDIT,((Rename *)a->bulk->pdata[item.data])->name,NULL);
@@ -1336,24 +1524,40 @@ void ui_pointer(Ui *u, int x, int y, unsigned button, gboolean down, unsigned mo
     a->dirty=TRUE;
     Hit *current=at(u,x,y);
     if (!down) {
-        if (u->resize_col>=0) state_write(a);
+        if (button!=1) return;
+        if (u->resize_col>=0 && a->column_widths[u->resize_col]!=u->resize_width)
+            state_write(a,SAVE_WIDTH,u->resize_col);
+        if (u->resize_panel && x!=u->resize_x)
+            state_write(a,u->resize_panel==1?SAVE_SIDEBAR_WIDTH:SAVE_INSPECTOR_WIDTH,NAME);
+        if (u->zoom_drag) state_write(a,SAVE_ZOOM,NAME);
+        if (u->favorite_drag && current && current->kind==FAVORITE) {
+            if (u->favorite_moved)
+                state_reorder_favorite(a,u->favorite_drag,current->path,y>=current->bounds.y+current->bounds.h/2);
+            else if (!strcmp(u->favorite_drag,current->path))
+                click(u,*current,x,y,mods,time);
+        }
+        g_clear_pointer(&u->favorite_drag,g_free);
+        u->favorite_moved=FALSE;
         u->resize_col=-1;
+        u->resize_panel=0;
+        u->zoom_drag=u->edit_drag=FALSE;
         u->page_drag=FALSE;
-        if (button==1&&!u->dragging&&u->down_row>=0&&current&&current->kind==FILE_ROW&&
-            current->data==u->down_row&&!u->menu->len&&!u->menu_block)
+        if (!u->dragging&&u->down_file&&current&&current->kind==FILE_ROW&&
+            !strcmp(u->down_file,current->path)&&!u->menu->len&&!u->menu_block)
             click(u,*current,x,y,mods,time);
-        u->down_row=-1;
+        g_clear_pointer(&u->down_file,g_free);
         u->pointer_drag=FALSE;
         return;
     }
     if (button==4||button==5||button==6||button==7) {
         int change=button==4||button==6?-1:1;
-        if (mods&ControlMask) app_action(a,change<0?ACT_ZOOM_IN:ACT_ZOOM_OUT);
-        else if (!u->menu->len&&!u->menu_block) {
+        if (u->menu->len) u->menu_scroll+=change*3;
+        else if (!u->menu_block) {
             if (a->bulk) u->bulk_y+=change*3;
+            else if (mods&ControlMask) app_action(a,change<0?ACT_ZOOM_IN:ACT_ZOOM_OUT);
             else if (button>=6 || (mods&ShiftMask)) u->offset_x=CLAMP(u->offset_x+change*45,0,u->max_x);
             else if (x<u->side_w) a->side_scroll+=change*72;
-            else a->data_scroll+=change*(a->view==DETAILS?3:1);
+            else if (in_listing(u,x,y)) a->data_scroll+=change*(a->view==DETAILS?3:1);
         }
         return;
     }
@@ -1367,17 +1571,24 @@ void ui_pointer(Ui *u, int x, int y, unsigned button, gboolean down, unsigned mo
         else g_ptr_array_set_size(u->menu,0);
         return;
     }
-    if (u->menu_block && (!current||(current->kind!=CONFLICT&&current->kind!=DIALOG_CANCEL&&current->kind!=EDIT))) return;
+    if (u->menu_block && (!current||(current->kind!=CONFLICT&&current->kind!=DIALOG_CANCEL&&
+                                   current->kind!=EDIT&&current->kind!=DELETE_TRASH))) return;
+    if (current&&current->kind==FAVORITE) {
+        g_free(u->favorite_drag);
+        u->favorite_drag=g_strdup(current->path);
+        u->down_x=x; u->down_y=y;
+        return;
+    }
     if (current&&current->kind==FILE_ROW) {
-        u->down_row=current->data;
+        g_free(u->down_file);
+        u->down_file=g_strdup(current->path);
         u->down_x=x; u->down_y=y;
         return;
     }
     if (current) click(u,*current,x,y,mods,time);
-    else if (!a->bulk&&x>=u->side_w&&y>=u->list_y&&y<u->list_y+u->list_h&&!(mods&(ControlMask|ShiftMask))) {
+    else if (!a->bulk&&in_listing(u,x,y)&&y>=u->list_y&&y<u->list_y+u->list_h&&!(mods&(ControlMask|ShiftMask))) {
         if (a->field==RENAME||a->field==NEW_FOLDER) submit_edit(u);
-        g_hash_table_remove_all(a->selected);
-        g_clear_pointer(&a->cursor,g_free);
+        model_clear_selection(a);
     }
 }
 
@@ -1387,15 +1598,27 @@ void ui_motion(Ui *u, int x, int y, unsigned mods)
     if (x!=u->px||y!=u->py) u->entered_at=g_get_monotonic_time();
     u->px=x; u->py=y;
     a->dirty=TRUE;
-    if (u->resize_col>=0) {
+    if (u->resize_panel==1) {
+        int max=CLAMP(u->width-u->inspect_w-235,120,540);
+        a->sidebar_width=CLAMP(u->resize_width+x-u->resize_x,120,max);
+    } else if (u->resize_panel==2) {
+        int max=CLAMP(u->width-u->side_w-235,150,600);
+        a->inspector_width=CLAMP(u->resize_width+u->resize_x-x,150,max);
+    } else if (u->resize_col>=0) {
         a->column_widths[u->resize_col]=CLAMP(u->resize_width+x-u->resize_x,48,2000);
+    } else if (u->zoom_drag) {
+        adjust_zoom(u,x);
+    } else if (u->edit_drag && a->field!=NORMAL) {
+        edit_at(u,x,TRUE);
+    } else if (u->favorite_drag) {
+        if (ABS(x-u->down_x)>6||ABS(y-u->down_y)>6) u->favorite_moved=TRUE;
     } else if (u->page_drag) {
         a->data_scroll=CLAMP((y-u->list_y)*u->list_max/MAX(1,u->list_h-1),0,u->list_max);
-    } else if (u->down_row>=0 && !u->dragging && (mods&Button1Mask) &&
-               (ABS(x-u->down_x)>6||ABS(y-u->down_y)>6) &&
-               (guint)u->down_row<a->visible->len && a->pick.mode==BROWSE) {
-        Entry *e=a->visible->pdata[u->down_row];
-        if (!g_hash_table_contains(a->selected,e->path)) model_select(a,u->down_row,FALSE,FALSE);
+    } else if (u->down_file && !u->dragging && (mods&Button1Mask) &&
+               (ABS(x-u->down_x)>6||ABS(y-u->down_y)>6) && a->pick.mode==BROWSE) {
+        int row=model_index(a,u->down_file);
+        if (row<0) return;
+        if (!g_hash_table_contains(a->selected,u->down_file)) model_select(a,row,FALSE,FALSE);
         GPtrArray *selection=model_selection(a);
         if (selection->len) {
             u->dragging=u->pointer_drag=TRUE;
@@ -1414,7 +1637,7 @@ void ui_leave(Ui *u)
 int ui_cursor(Ui *u)
 {
     Hit *h=at(u,u->px,u->py);
-    if (u->resize_col>=0 || (h&&h->kind==RESIZE)) return 1;
+    if (u->resize_panel || u->resize_col>=0 || (h&&(h->kind==RESIZE||h->kind==RESIZE_PANEL))) return 1;
     if (h&&h->kind==EDIT) return 2;
     return 0;
 }
@@ -1439,8 +1662,9 @@ static gboolean drop_favorite(Ui *u,int x,int y)
 
 gboolean ui_drop_available(Ui *u,int x,int y)
 {
+    Hit *h=at(u,x,y);
     return u->app->pick.mode==BROWSE&&!(u->app->bulk||u->menu_block||u->menu->len)&&
-           (drop_favorite(u,x,y)||(x>=0&&y>=54&&x<u->width&&y<u->height-32&&u->app->location));
+           (drop_favorite(u,x,y)||(u->app->location && (in_listing(u,x,y)||(h&&h->kind==PLACE))));
 }
 
 gboolean ui_drop(Ui *u,GPtrArray *paths,int x,int y,gboolean move)
@@ -1454,18 +1678,17 @@ gboolean ui_drop(Ui *u,GPtrArray *paths,int x,int y,gboolean move)
     if (drop_favorite(u,x,y)) {
         for (guint i=0;i<paths->len;++i) {
             if (g_file_test(paths->pdata[i],G_FILE_TEST_IS_DIR)) {
-                model_favorite(a,paths->pdata[i],NULL);
+                state_favorite(a,paths->pdata[i],NULL);
                 ok=TRUE;
             }
         }
-        if (ok) state_favorites(a);
         g_ptr_array_unref(paths);
     } else if (paths->len) {
         const char *dest=a->location;
         Hit *h=at(u,x,y);
-        if (h&&h->kind==FILE_ROW&&(guint)h->data<a->visible->len) {
-            Entry *e=a->visible->pdata[h->data];
-            if (e->directory) dest=e->path;
+        if (h&&h->kind==FILE_ROW) {
+            Entry *e=model_entry(a,h->path);
+            if (e&&e->directory) dest=e->path;
         } else if (h&&h->kind==PLACE&&(guint)h->data<a->places->len) {
             Place *p=a->places->pdata[h->data];
             if (p->path) dest=p->path;
@@ -1477,7 +1700,8 @@ gboolean ui_drop(Ui *u,GPtrArray *paths,int x,int y,gboolean move)
 }
 
 gboolean ui_dragging(Ui *u) {return u->dragging;}
-void ui_drag_ended(Ui *u) {u->dragging=FALSE;u->down_row=-1;u->pointer_drag=FALSE;u->app->dirty=TRUE;}
+gboolean ui_menu_active(Ui *u) {return u->menu->len>0;}
+void ui_drag_ended(Ui *u) {u->dragging=FALSE;g_clear_pointer(&u->down_file,g_free);u->pointer_drag=FALSE;u->app->dirty=TRUE;}
 
 gboolean ui_key(Ui *u, unsigned long key, unsigned mods, const char *input, int length)
 {
@@ -1486,9 +1710,13 @@ gboolean ui_key(Ui *u, unsigned long key, unsigned mods, const char *input, int 
     a->dirty=TRUE;
     if (u->menu->len) {
         if (key==XK_Escape) g_ptr_array_set_size(u->menu,0);
-        else if (key==XK_Up) u->menu_at=(u->menu_at+(int)u->menu->len-1)%(int)u->menu->len;
-        else if (key==XK_Down) u->menu_at=(u->menu_at+1)%(int)u->menu->len;
-        else if (key==XK_Return||key==XK_KP_Enter) menu_click(u,MAX(0,u->menu_at));
+        else if (key==XK_Up||key==XK_Down) {
+            int step=key==XK_Up?-1:1, count=(int)u->menu->len;
+            int active=u->menu_at>=0?u->menu_at:(step>0?u->menu_scroll-1:u->menu_scroll);
+            u->menu_at=(active+step+count)%count;
+            if (u->menu_at<u->menu_scroll) u->menu_scroll=u->menu_at;
+            else if (u->menu_at>=u->menu_scroll+u->menu_rows) u->menu_scroll=u->menu_at-u->menu_rows+1;
+        } else if (key==XK_Return||key==XK_KP_Enter) menu_click(u,u->menu_at>=0?u->menu_at:u->menu_scroll);
         return TRUE;
     }
     if (key==XK_Escape) {
@@ -1496,29 +1724,35 @@ gboolean ui_key(Ui *u, unsigned long key, unsigned mods, const char *input, int 
         else app_escape(a);
         return TRUE;
     }
-    if (a->deferred||a->confirm_path) return TRUE;
+    if (a->deferred||a->confirm_path||a->purge) return TRUE;
     if (a->field!=NORMAL) {
         edit_sync(u);
         cui_edit_state s=cui_edit_get_state(u->edit);
         if (key==XK_Return||key==XK_KP_Enter) submit_edit(u);
-        else if (key==XK_BackSpace) cui_edit_backspace(u->edit);
-        else if (key==XK_Delete||key==XK_KP_Delete) cui_edit_delete(u->edit);
-        else if (key==XK_Left) cui_edit_move(u->edit,ctrl?CUI_EDIT_WORD_PREVIOUS:CUI_EDIT_GRAPHEME_PREVIOUS,shift);
-        else if (key==XK_Right) cui_edit_move(u->edit,ctrl?CUI_EDIT_WORD_NEXT:CUI_EDIT_GRAPHEME_NEXT,shift);
-        else if (key==XK_Home) cui_edit_move(u->edit,CUI_EDIT_LINE_START,shift);
-        else if (key==XK_End) cui_edit_move(u->edit,CUI_EDIT_LINE_END,shift);
+        else if (key==XK_BackSpace) {
+            if (ctrl) cui_edit_backspace_word(u->edit); else cui_edit_backspace_grapheme(u->edit);
+        } else if ((key==XK_Delete||key==XK_KP_Delete)&&!shift) {
+            if (ctrl) cui_edit_delete_word(u->edit); else cui_edit_delete_grapheme(u->edit);
+        } else if (key==XK_Left||key==XK_KP_Left)
+            cui_edit_move(u->edit,ctrl?CUI_EDIT_UNICODE_WORD_PREVIOUS:CUI_EDIT_GRAPHEME_PREVIOUS,shift);
+        else if (key==XK_Right||key==XK_KP_Right)
+            cui_edit_move(u->edit,ctrl?CUI_EDIT_UNICODE_WORD_NEXT:CUI_EDIT_GRAPHEME_NEXT,shift);
+        else if (key==XK_Home||key==XK_KP_Home) cui_edit_move(u->edit,CUI_EDIT_START,shift);
+        else if (key==XK_End||key==XK_KP_End) cui_edit_move(u->edit,CUI_EDIT_END,shift);
         else if (key==XK_Up&&a->field==SEARCH) model_move_cursor(a,-1,shift);
         else if (key==XK_Down&&a->field==SEARCH) model_move_cursor(a,1,shift);
         else if (ctrl&&(key==XK_a||key==XK_A)) cui_edit_select(u->edit,0,strlen(a->edit));
         else if (ctrl&&(key==XK_z||key==XK_Z)) { if (shift) cui_edit_redo(u->edit); else cui_edit_undo(u->edit); }
-        else if (ctrl&&(key==XK_v||key==XK_V)) host_text_paste(a->host);
-        else if (ctrl&&(key==XK_c||key==XK_C||key==XK_x||key==XK_X)) {
+        else if (ctrl&&(key==XK_y||key==XK_Y)) cui_edit_redo(u->edit);
+        else if ((ctrl&&(key==XK_v||key==XK_V))||(shift&&(key==XK_Insert||key==XK_KP_Insert))) host_text_paste(a->host);
+        else if ((ctrl&&(key==XK_c||key==XK_C||key==XK_x||key==XK_X||key==XK_Insert||key==XK_KP_Insert))||
+                 (shift&&(key==XK_Delete||key==XK_KP_Delete))) {
             GPtrArray *paths=g_ptr_array_new_with_free_func(g_free);
             if (s.anchor!=s.cursor) {
                 size_t left=MIN(s.anchor,s.cursor), right=MAX(s.anchor,s.cursor);
                 g_ptr_array_add(paths,g_strndup(a->edit+left,right-left));
                 host_copy(a->host,paths,FALSE,TRUE);
-                if (key==XK_x||key==XK_X) cui_edit_backspace(u->edit);
+                if (key==XK_x||key==XK_X||key==XK_Delete||key==XK_KP_Delete) cui_edit_backspace_grapheme(u->edit);
             }
             g_ptr_array_unref(paths);
         } else if (!ctrl&&!(mods&Mod1Mask)&&length>0&&(unsigned char)*input>=0x20) {

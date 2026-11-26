@@ -1,7 +1,11 @@
 #include "dirlane.h"
 
 #include <errno.h>
+#include <fcntl.h>
+#include <glib/gstdio.h>
 #include <string.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 const char *const view_names[] = {"details", "icons", "compact"};
 const char *const column_names[] = {"name", "size", "type", "modified", "created", "permissions", "owner"};
@@ -184,11 +188,13 @@ void settings_init(Settings *s, const char *override)
     s->hidden = boolean(f, "listing", "show-hidden", FALSE);
     s->thumbnails = boolean(f, "listing", "thumbnails", TRUE);
     s->inspector = boolean(f, "window", "inspector", FALSE);
+    s->auto_inspector = boolean(f, "window", "auto-inspector", TRUE);
     s->show_sidebar = boolean(f, "window", "sidebar", TRUE);
     s->remember_layout = boolean(f, "window", "remember-layout", TRUE);
     s->remember_favorites = boolean(f, "navigation", "remember-favorites", TRUE);
     s->show_mounts = boolean(f, "navigation", "show-mounts", TRUE);
-    s->home_button = boolean(f, "toolbar", "home", TRUE);
+    s->home_button = boolean(f, "toolbar", "home", FALSE);
+    s->refresh_button = boolean(f, "toolbar", "refresh", FALSE);
     s->up_button = boolean(f, "toolbar", "parent", TRUE);
     s->history_buttons = boolean(f, "toolbar", "history", TRUE);
     s->terminal_button = boolean(f, "toolbar", "terminal", TRUE);
@@ -210,35 +216,57 @@ void settings_clear(Settings *s)
     g_key_file_unref(s->ini);
 }
 
-void state_read(App *a)
+static GKeyFile *state_file(const App *a)
 {
-    Settings *s = &a->config;
-    a->state_path = app_path("XDG_STATE_HOME", ".local/state", "state.ini");
     GKeyFile *state = g_key_file_new();
     g_key_file_load_from_file(state, a->state_path, G_KEY_FILE_NONE, NULL);
+    return state;
+}
+
+static char *folder_group(const char *path)
+{
+    if (!path) return NULL;
+    char *uri = !strcmp(path, TRASH) ? g_strdup(TRASH) : g_filename_to_uri(path, NULL, NULL);
+    if (!uri) return NULL;
+    char *group = g_strconcat("folder ", uri, NULL);
+    g_free(uri);
+    return group;
+}
+
+static void read_folder(App *a, GKeyFile *state, const char *group)
+{
+    const Settings *s = &a->config;
     a->view = s->view;
     a->sort = s->sort;
     a->descending = s->descending;
     a->hidden = s->hidden;
     a->thumbs = s->thumbnails;
-    a->inspector = s->inspector;
-    a->sidebar = s->show_sidebar;
     a->zoom = s->zoom;
     memcpy(a->column_widths, s->widths, sizeof a->column_widths);
-    if (s->remember_layout && a->pick.mode == BROWSE) {
-        a->view = integer(state, "layout", "mode", a->view, 0, VIEW_COUNT - 1);
-        a->sort = integer(state, "layout", "sort", a->sort, 0, COLUMN_COUNT - 1);
-        a->descending = boolean(state, "layout", "descending", a->descending);
-        a->hidden = boolean(state, "layout", "hidden", a->hidden);
-        a->thumbs = boolean(state, "layout", "thumbnails", a->thumbs);
-        a->inspector = boolean(state, "layout", "inspector", a->inspector);
-        a->sidebar = boolean(state, "layout", "sidebar", a->sidebar);
-        a->zoom = integer(state, "layout", "zoom", a->zoom, 60, 200);
-        for (int i = 0; i < COLUMN_COUNT; ++i)
-            a->column_widths[i] = integer(state, "widths", column_names[i], a->column_widths[i], 48, 2000);
-    }
+    if (!group) return;
+    a->view = integer(state, group, "mode", a->view, 0, VIEW_COUNT - 1);
+    a->sort = integer(state, group, "sort", a->sort, 0, COLUMN_COUNT - 1);
+    a->descending = boolean(state, group, "descending", a->descending);
+    a->hidden = boolean(state, group, "hidden", a->hidden);
+    a->thumbs = boolean(state, group, "thumbnails", a->thumbs);
+    a->zoom = integer(state, group, "zoom", a->zoom, 60, 200);
+    for (int i = 0; i < COLUMN_COUNT; ++i)
+        a->column_widths[i] = integer(state, group, column_names[i], a->column_widths[i], 48, 2000);
+}
 
-    if (s->remember_favorites && g_key_file_has_key(state, "favorites", "paths", NULL)) {
+void state_folder(App *a)
+{
+    char *group = a->config.remember_layout && a->pick.mode == BROWSE ? folder_group(a->location) : NULL;
+    GKeyFile *state = group ? state_file(a) : NULL;
+    read_folder(a, state, group);
+    g_clear_pointer(&state, g_key_file_unref);
+    g_free(group);
+}
+
+static void read_favorites(App *a, GKeyFile *state)
+{
+    g_ptr_array_set_size(a->favorites, 0);
+    if (a->config.remember_favorites && g_key_file_has_key(state, "favorites", "paths", NULL)) {
         gsize n = 0, labels_n = 0;
         char **paths = g_key_file_get_string_list(state, "favorites", "paths", &n, NULL);
         char **labels = g_key_file_get_string_list(state, "favorites", "labels", &labels_n, NULL);
@@ -247,61 +275,198 @@ void state_read(App *a)
         g_strfreev(labels);
     } else {
         gsize n = 0;
-        char **labels = g_key_file_get_keys(s->ini, "favorites", &n, NULL);
+        GKeyFile *ini = a->config.ini;
+        char **labels = g_key_file_get_keys(ini, "favorites", &n, NULL);
         if (!labels) {
-            model_favorite(a, s->home, "Home");
+            model_favorite(a, a->config.home, "Home");
             model_favorite(a, TRASH, "Trash");
         }
         for (gsize i = 0; labels && i < n; ++i) {
-            char *path = g_key_file_get_string(s->ini, "favorites", labels[i], NULL);
+            char *path = g_key_file_get_string(ini, "favorites", labels[i], NULL);
             model_favorite(a, path, labels[i]);
             g_free(path);
         }
         g_strfreev(labels);
     }
-    g_key_file_unref(state);
+    a->dirty = TRUE;
 }
 
-static void write_state(App *a, gboolean favorites)
+static void state_changed(GFileMonitor *monitor, GFile *file, GFile *other,
+                          GFileMonitorEvent event, gpointer data)
 {
-    if (!a->state_path || (favorites ? !a->config.remember_favorites :
-                           a->pick.mode != BROWSE || !a->config.remember_layout)) return;
-    GKeyFile *state = g_key_file_new();
-    g_key_file_load_from_file(state, a->state_path, G_KEY_FILE_NONE, NULL);
-    if (!favorites) {
-        g_key_file_set_integer(state, "layout", "mode", a->view);
-        g_key_file_set_integer(state, "layout", "sort", a->sort);
-        g_key_file_set_boolean(state, "layout", "descending", a->descending);
-        g_key_file_set_boolean(state, "layout", "hidden", a->hidden);
-        g_key_file_set_boolean(state, "layout", "thumbnails", a->thumbs);
-        g_key_file_set_boolean(state, "layout", "inspector", a->inspector);
-        g_key_file_set_boolean(state, "layout", "sidebar", a->sidebar);
-        g_key_file_set_integer(state, "layout", "zoom", a->zoom);
-        for (int i = 0; i < COLUMN_COUNT; ++i)
-            g_key_file_set_integer(state, "widths", column_names[i], a->column_widths[i]);
-    } else {
-        char **paths = g_new0(char *, a->favorites->len + 1);
-        const char **labels = g_new0(const char *, a->favorites->len + 1);
-        for (guint i = 0; i < a->favorites->len; ++i) {
-            Place *p = g_ptr_array_index(a->favorites, i);
-            paths[i] = !strcmp(p->path, TRASH) ? g_strdup(TRASH) : g_filename_to_uri(p->path, NULL, NULL);
-            labels[i] = p->label;
-        }
-        g_key_file_set_string_list(state, "favorites", "paths", (const char *const *)paths, a->favorites->len);
-        g_key_file_set_string_list(state, "favorites", "labels", labels, a->favorites->len);
-        g_strfreev(paths);
-        g_free(labels);
+    (void)monitor; (void)event;
+    App *a = data;
+    GFile *state = g_file_new_for_path(a->state_path);
+    gboolean changed = (file && g_file_equal(file, state)) || (other && g_file_equal(other, state));
+    g_object_unref(state);
+    if (!changed || a->quitting) return;
+    GKeyFile *stored = state_file(a);
+    read_favorites(a, stored);
+    g_key_file_unref(stored);
+}
+
+void state_read(App *a)
+{
+    const Settings *s = &a->config;
+    a->state_path = app_path("XDG_STATE_HOME", ".local/state", "state.ini");
+    GKeyFile *state = state_file(a);
+    read_folder(a, NULL, NULL);
+    a->inspector = s->inspector;
+    a->auto_inspector = s->auto_inspector && a->pick.mode == BROWSE;
+    a->inspector_override = -1;
+    a->sidebar = s->show_sidebar;
+    a->sidebar_width = s->sidebar_width;
+    a->inspector_width = s->inspector_width;
+    if (s->remember_layout && a->pick.mode == BROWSE) {
+        a->inspector = boolean(state, "layout", "inspector", a->inspector);
+        a->auto_inspector = boolean(state, "layout", "auto-inspector", a->auto_inspector);
+        a->sidebar = boolean(state, "layout", "sidebar", a->sidebar);
+        a->sidebar_width = integer(state, "layout", "sidebar-width", a->sidebar_width, 120, 540);
+        a->inspector_width = integer(state, "layout", "inspector-width", a->inspector_width, 150, 600);
     }
+    read_favorites(a, state);
+    g_key_file_unref(state);
+    if (s->remember_favorites) {
+        char *dir = g_path_get_dirname(a->state_path);
+        if (!g_mkdir_with_parents(dir, 0700)) {
+            GFile *file = g_file_new_for_path(dir);
+            a->state_monitor = g_file_monitor_directory(file, G_FILE_MONITOR_WATCH_MOVES, NULL, NULL);
+            if (a->state_monitor)
+                g_signal_connect(a->state_monitor, "changed", G_CALLBACK(state_changed), a);
+            g_object_unref(file);
+        }
+        g_free(dir);
+    }
+}
+
+static int lock_state(App *a)
+{
     char *dir = g_path_get_dirname(a->state_path);
+    char *path = g_build_filename(dir, "state.lock", NULL);
+    int fd = -1, result;
+    if (g_mkdir_with_parents(dir, 0700) == 0)
+        fd = g_open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd >= 0) {
+        do result = flock(fd, LOCK_EX); while (result < 0 && errno == EINTR);
+        if (result < 0) {
+            int error = errno;
+            close(fd);
+            errno = error;
+            fd = -1;
+        }
+    }
+    if (fd < 0) model_notice(a, "Could not lock state: %s", g_strerror(errno));
+    g_free(path);
+    g_free(dir);
+    return fd;
+}
+
+static void save_state(App *a, GKeyFile *state, int fd)
+{
     GError *error = NULL;
-    if (g_mkdir_with_parents(dir, 0700)) model_notice(a, "Could not save state: %s", g_strerror(errno));
-    else if (!g_key_file_save_to_file(state, a->state_path, &error)) {
+    if (!g_key_file_save_to_file(state, a->state_path, &error)) {
         model_notice(a, "%s", error->message);
         g_error_free(error);
     }
-    g_free(dir);
     g_key_file_unref(state);
+    close(fd);
 }
 
-void state_write(App *a) { write_state(a, FALSE); }
-void state_favorites(App *a) { write_state(a, TRUE); }
+void state_write(App *a, StateChange change, Column column)
+{
+    if (a->pick.mode != BROWSE || !a->config.remember_layout) return;
+    char *folder = change <= SAVE_WIDTH ? folder_group(a->location) : NULL;
+    if (change <= SAVE_WIDTH && !folder) return;
+    int fd = lock_state(a);
+    if (fd < 0) {
+        g_free(folder);
+        return;
+    }
+    GKeyFile *state = state_file(a);
+    const char *layout = "layout";
+    switch (change) {
+    case SAVE_VIEW: g_key_file_set_integer(state, folder, "mode", a->view); break;
+    case SAVE_SORT:
+        g_key_file_set_integer(state, folder, "sort", a->sort);
+        g_key_file_set_boolean(state, folder, "descending", a->descending);
+        break;
+    case SAVE_HIDDEN: g_key_file_set_boolean(state, folder, "hidden", a->hidden); break;
+    case SAVE_THUMBS: g_key_file_set_boolean(state, folder, "thumbnails", a->thumbs); break;
+    case SAVE_ZOOM: g_key_file_set_integer(state, folder, "zoom", a->zoom); break;
+    case SAVE_WIDTH: g_key_file_set_integer(state, folder, column_names[column], a->column_widths[column]); break;
+    case SAVE_SIDEBAR: g_key_file_set_boolean(state, layout, "sidebar", a->sidebar); break;
+    case SAVE_SIDEBAR_WIDTH: g_key_file_set_integer(state, layout, "sidebar-width", a->sidebar_width); break;
+    case SAVE_INSPECTOR_WIDTH: g_key_file_set_integer(state, layout, "inspector-width", a->inspector_width); break;
+    case SAVE_INSPECTOR: g_key_file_set_boolean(state, layout, "inspector", a->inspector); break;
+    case SAVE_AUTO_INSPECTOR:
+        g_key_file_set_boolean(state, layout, "auto-inspector", a->auto_inspector);
+        g_key_file_set_boolean(state, layout, "inspector", a->inspector);
+        break;
+    }
+    save_state(a, state, fd);
+    g_free(folder);
+}
+
+static int favorite_index(App *a, const char *path)
+{
+    for (guint i = 0; i < a->favorites->len; ++i)
+        if (!strcmp(((Place *)a->favorites->pdata[i])->path, path)) return i;
+    return -1;
+}
+
+static void change_favorite(App *a, const char *input, const char *label, gboolean remove,
+                            const char *relative_to, gboolean after)
+{
+    char *path = absolute(input, a->location);
+    char *target = g_strdup(relative_to);
+    char *name = g_strdup(label);
+    if (!path) goto done;
+    int fd = a->config.remember_favorites ? lock_state(a) : -1;
+    GKeyFile *state = fd >= 0 ? state_file(a) : NULL;
+    if (state) read_favorites(a, state);
+    if (remove) {
+        int from = favorite_index(a, path);
+        if (from >= 0) g_ptr_array_remove_index(a->favorites, from);
+    } else if (target) {
+        int from = favorite_index(a, path), to = favorite_index(a, target);
+        if (from >= 0 && to >= 0 && from != to) {
+            Place *favorite = g_ptr_array_steal_index(a->favorites, from);
+            g_ptr_array_insert(a->favorites, to - (from < to) + after, favorite);
+        }
+    } else model_favorite(a, path, name);
+    if (state) {
+        const guint len = a->favorites->len;
+        char **paths = g_new0(char *, len + 1);
+        const char **labels = g_new0(const char *, len + 1);
+        for (guint i = 0; i < len; ++i) {
+            Place *p = a->favorites->pdata[i];
+            paths[i] = !strcmp(p->path, TRASH) ? g_strdup(TRASH) : g_filename_to_uri(p->path, NULL, NULL);
+            labels[i] = p->label;
+        }
+        g_key_file_set_string_list(state, "favorites", "paths", (const char *const *)paths, len);
+        g_key_file_set_string_list(state, "favorites", "labels", labels, len);
+        g_strfreev(paths);
+        g_free(labels);
+        save_state(a, state, fd);
+    }
+    a->dirty = TRUE;
+done:
+    g_free(path);
+    g_free(target);
+    g_free(name);
+}
+
+void state_favorite(App *a, const char *path, const char *label)
+{
+    change_favorite(a, path, label, FALSE, NULL, FALSE);
+}
+
+void state_remove_favorite(App *a, const char *path)
+{
+    change_favorite(a, path, NULL, TRUE, NULL, FALSE);
+}
+
+void state_reorder_favorite(App *a, const char *path, const char *target, gboolean after)
+{
+    change_favorite(a, path, NULL, FALSE, target, after);
+}

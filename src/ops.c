@@ -1,5 +1,7 @@
 #include "dirlane.h"
 
+#include <dirent.h>
+
 #include <archive.h>
 #include <archive_entry.h>
 #include <errno.h>
@@ -74,6 +76,105 @@ static gboolean delete_tree(const char *path, GError **error)
     }
     g_dir_close(dir);
     return ok && (g_rmdir(path) == 0 || io_error(error, path));
+}
+
+static gboolean same_file(const struct stat *a, const struct stat *b)
+{
+    return a->st_dev == b->st_dev && a->st_ino == b->st_ino;
+}
+
+static gboolean purge_at(int parent, const char *name, const struct stat *expected,
+                         dev_t device, GCancellable *cancel, GError **error)
+{
+    if (g_cancellable_set_error_if_cancelled(cancel, error)) return FALSE;
+    struct stat st;
+    if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW)) return io_error(error, name);
+    if (st.st_dev != device || (expected && !same_file(expected, &st))) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "%s changed or is a mount point.", name);
+        return FALSE;
+    }
+    gboolean directory = S_ISDIR(st.st_mode);
+    if (directory) {
+        int fd = openat(parent, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (fd < 0) return io_error(error, name);
+        struct stat opened;
+        if (fstat(fd, &opened) || !same_file(&st, &opened)) {
+            close(fd);
+            g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "%s changed before deletion.", name);
+            return FALSE;
+        }
+        DIR *dir = fdopendir(fd);
+        if (!dir) {
+            int saved = errno;
+            close(fd);
+            errno = saved;
+            return io_error(error, name);
+        }
+        gboolean ok = TRUE;
+        while (ok) {
+            errno = 0;
+            struct dirent *entry = readdir(dir);
+            if (!entry) {
+                if (errno) ok = io_error(error, name);
+                break;
+            }
+            if (strcmp(entry->d_name, ".") && strcmp(entry->d_name, ".."))
+                ok = purge_at(fd, entry->d_name, NULL, device, cancel, error);
+        }
+        closedir(dir);
+        if (!ok) return FALSE;
+    }
+    struct stat current;
+    if (fstatat(parent, name, &current, AT_SYMLINK_NOFOLLOW)) return io_error(error, name);
+    if (!same_file(&st, &current)) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "%s changed before deletion.", name);
+        return FALSE;
+    }
+    return unlinkat(parent, name, directory ? AT_REMOVEDIR : 0) == 0 || io_error(error, name);
+}
+
+void trash_item_free(gpointer data)
+{
+    TrashItem *item = data;
+    g_free(item->info);
+    g_free(item);
+}
+
+static gboolean purge(Job *job, guint index, const char *path, GError **error)
+{
+    const TrashItem *item = job->purge->pdata[index];
+    g_autofree char *files = g_path_get_dirname(path);
+    g_autofree char *base = g_path_get_dirname(files);
+    g_autofree char *name = g_path_get_basename(path);
+    int flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
+    int root = open(base, flags);
+    if (root < 0) return io_error(error, base);
+    int payloads = openat(root, "files", flags);
+    int records = openat(root, "info", flags);
+    gboolean ok = FALSE;
+    struct stat payload_dir, records_dir, st;
+    if (payloads < 0 || records < 0 || fstat(payloads, &payload_dir) ||
+        fstat(records, &records_dir) || payload_dir.st_uid != getuid() || records_dir.st_uid != getuid()) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "Could not verify the Trash folders.");
+    } else if (fstatat(payloads, name, &st, AT_SYMLINK_NOFOLLOW)) {
+        io_error(error, path);
+    } else if ((guint64)st.st_ino != item->inode || (guint32)st.st_dev != item->device) {
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "%s changed before deletion.", name);
+    } else {
+        g_autofree char *record = g_path_get_basename(item->info);
+        struct stat original_info;
+        gboolean had_info = !fstatat(records, record, &original_info, AT_SYMLINK_NOFOLLOW);
+        ok = purge_at(payloads, name, &st, payload_dir.st_dev, job->cancel, error);
+        struct stat current_info, replacement;
+        if (ok && had_info && fstatat(payloads, name, &replacement, AT_SYMLINK_NOFOLLOW) && errno == ENOENT &&
+            !fstatat(records, record, &current_info, AT_SYMLINK_NOFOLLOW) &&
+            same_file(&original_info, &current_info) && unlinkat(records, record, 0) && errno != ENOENT)
+            ok = io_error(error, item->info);
+    }
+    if (payloads >= 0) close(payloads);
+    if (records >= 0) close(records);
+    close(root);
+    return ok;
 }
 
 typedef struct {
@@ -545,6 +646,7 @@ void job_free(Job *job)
     g_clear_pointer(&job->paths, g_ptr_array_unref);
     g_clear_pointer(&job->trash_records, g_ptr_array_unref);
     g_clear_pointer(&job->rename, g_ptr_array_unref);
+    g_clear_pointer(&job->purge, g_ptr_array_unref);
     g_clear_object(&job->cancel);
     g_free(job->target); g_free(job->origin); g_free(job->current); g_free(job->error);
     g_mutex_clear(&job->lock);
@@ -562,6 +664,8 @@ static gboolean process(Job *job, guint i, const char *path, GError **error)
     }
     case EXTRACT:
         return extract(job, path, error);
+    case PURGE:
+        return purge(job, i, path, error);
     case RESTORE: {
         Rename *entry = job->trash_records->pdata[i];
         char *parent = g_path_get_dirname(entry->name);
@@ -661,7 +765,7 @@ static void job_done(GObject *source, GAsyncResult *result, gpointer data)
     if (!ok) model_notice(app, "Cancelled · %u completed", job->done);
     else if (job->failed) model_notice(app, "%u completed · %u skipped or failed · %s", job->done, job->failed, job->error);
     else {
-        static const char *const labels[] = {"Copied", "Moved", "Moved to Trash", "Restored", "Extracted", "Renamed"};
+        static const char *const labels[] = {"Copied", "Moved", "Moved to Trash", "Restored", "Extracted", "Renamed", "Permanently deleted"};
         if (job->kind == BULK_RENAME) model_notice(app, "%u items renamed", job->rename->len);
         else model_notice(app, "%s · %u %s", labels[job->kind], job->done, job->done == 1 ? "item" : "items");
     }

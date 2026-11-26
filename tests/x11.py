@@ -52,6 +52,10 @@ def window(name):
                     f"Window never appeared: {name}")
 
 
+def windows():
+    return set(run("xdotool", "search", "--onlyvisible", "--name", "^Dirlane$").decode().splitlines())
+
+
 def key(win, *keys):
     run("xdotool", "windowfocus", "--sync", win, "key", "--clearmodifiers", *keys)
 
@@ -80,6 +84,12 @@ def wait_file(path):
     wait_for(path.exists, f"Missing {path}")
 
 
+def saved_state():
+    saved = configparser.ConfigParser(interpolation=None)
+    saved.read(Path(os.environ["XDG_STATE_HOME"]) / "dirlane" / "state.ini")
+    return saved
+
+
 def test_explorer(home):
     for name in ("Camera", "Handoff", "Project"):
         (home / name).mkdir()
@@ -91,18 +101,25 @@ def test_explorer(home):
     win = window("Dirlane")
     wait_for(lambda: status()["visible"] == 6, "Initial directory")
     assert status()["location"] == str(home)
+    assert status()["visibleBytes"] == 5 and status()["freeBytes"] > 0
+    assert status()["autoInspector"] and not status()["inspector"]
     drag(win, (489, 70), (550, 70))
-    state_path = Path(os.environ["XDG_STATE_HOME"]) / "dirlane" / "state.ini"
-    wait_file(state_path)
-    saved = configparser.ConfigParser()
-    saved.read(state_path)
-    assert saved.getint("widths", "name") == 326, state_path.read_text()
+    group = "folder " + home.as_uri()
+    assert saved_state().getint(group, "name") == 326
     drag(win, (274, 103), (100, 107))
     wait_for(lambda: any(p["name"] == "Camera" for p in json.loads(ctl("favorites"))), "Drag to favorites")
+    drag(win, (100, 162), (80, 98))
+    assert [p["name"] for p in json.loads(ctl("favorites"))] == ["Camera", "Home", "Trash"]
+    click(win, 300, 500, 3)
+    key(win, *["Down"] * 5, "Return", "Down", "Down", "Return")
+    assert status()["sort"] == "size", "Sort from empty-space context menu"
+    ctl("sort", "name", "asc")
     click(win, 274, 103)
     wait_for(lambda: status()["selected"] == [str(home / "Camera")], "Click did not select the first row")
+    assert status()["inspector"]
     key(win, "shift+Down")
     assert status()["selected"] == [str(home / "Camera"), str(home / "Handoff")]
+    assert not status()["inspector"]
     key(win, "ctrl+l")
     typing(win, str(home / "Project"))
     key(win, "Return")
@@ -117,6 +134,15 @@ def test_explorer(home):
     typing(win, "onx")
     wait_for(lambda: status()["query"] == "onx", "Live search")
     assert [r["name"] for r in rows()] == ["one.txt"]
+    key(win, "ctrl+a")
+    typing(win, "alpha beta gamma")
+    key(win, "ctrl+Left", "ctrl+Left", "ctrl+Delete")
+    wait_for(lambda: status()["query"] == "alpha  gamma", "Word navigation and deletion")
+    key(win, "Home", "ctrl+shift+Right")
+    typing(win, "delta")
+    wait_for(lambda: status()["query"] == "delta  gamma", "Word range selection")
+    key(win, "End", "ctrl+BackSpace")
+    wait_for(lambda: status()["query"] == "delta  ", "Backspace by word")
     key(win, "Escape")
     wait_for(lambda: status()["query"] is None, "Search did not clear")
     key(win, "ctrl+h")
@@ -124,13 +150,20 @@ def test_explorer(home):
     key(win, "ctrl+2", "F4", "ctrl+plus")
     wait_for(lambda: status()["view"] == "icons" and status()["inspector"] and status()["zoom"] == 110, "View shortcuts")
     key(win, "ctrl+3", "ctrl+0", "F4", "ctrl+1")
+    drag(win, (973, 704), (1048, 704))
+    wait_for(lambda: status()["zoom"] == 200, "Zoom slider")
+    click(win, 1085, 704)
+    wait_for(lambda: status()["zoom"] == 100, "Zoom reset")
     ctl("select", "one.txt")
     key(win, "shift+Return")
     typing(win, "report")
     key(win, "Return")
     wait_file(home / "report.txt")
     ctl("select", "report.txt", "two.txt")
-    key(win, "shift+Return")
+    assert status()["selectedBytes"] == 5 and not status()["inspector"]
+    report_y = 103 + 30 * next(i for i, row in enumerate(rows()) if row["name"] == "report.txt")
+    click(win, 300, report_y, 3)
+    key(win, "Down", "Return")
     wait_for(lambda: len(json.loads(ctl("bulk", "plan"))) == 2, "Bulk rename did not open")
     ctl("bulk", "configure", "draft-", "", "7", "2", "0", "before")
     ctl("bulk", "edit", "1", "archive.zip")
@@ -147,8 +180,10 @@ def test_explorer(home):
     typing(win, "Client Notes")
     key(win, "Return")
     wait_file(home / "Client Notes")
-    key(win, "ctrl+shift+n", "Escape")
-    assert not (home / "New Folder").exists()
+    key(win, "ctrl+shift+n")
+    wait_file(home / "New Folder")
+    key(win, "Escape")
+    wait_for(lambda: not (home / "New Folder").exists(), "Cancel inline folder creation")
     (home / "watched.txt").touch()
     wait_for(lambda: any(r["name"] == "watched.txt" for r in rows()), "External update was not detected")
     ctl("select", "report.txt")
@@ -207,6 +242,112 @@ def test_explorer(home):
     assert any(p["name"] == "Staging" for p in json.loads(ctl("favorites")))
     ctl("quit")
     assert app.wait(timeout=5) == 0
+
+
+def test_windows_and_trash(home):
+    source = home / "Project"
+    sibling = home / "Camera"
+    data = Path(os.environ["XDG_DATA_HOME"])
+    applications = data / "applications"
+    applications.mkdir()
+    opened = data / "opened-from-inspector"
+    opener = data / "open-test-file"
+    opener.write_text(f'#!/bin/sh\nprintf "%s\\n" "$1" > "{opened}"\n')
+    opener.chmod(0o755)
+    (applications / "dirlane-test-viewer.desktop").write_text(
+        f"[Desktop Entry]\nName=Test Viewer\nType=Application\nExec={opener} %f\nMimeType=text/plain;\n"
+    )
+    (Path(os.environ["XDG_CONFIG_HOME"]) / "mimeapps.list").write_text(
+        "[Added Associations]\ntext/plain=dirlane-test-viewer.desktop;\n"
+    )
+    a = start(BIN, source)
+    first = window("Dirlane")
+    wait_for(lambda: status()["location"] == str(source), "First window")
+    ctl("view", "compact")
+    ctl("sort", "modified", "desc")
+    drag(first, (224, 280), (264, 280))
+    wait_for(lambda: status()["sidebarWidth"] == 264, "Resize left sidebar")
+    (source / "delete-me.txt").write_text("discard")
+    (source / ".also-delete").touch()
+    (source / "discard-folder").mkdir()
+    (source / "discard-folder" / "file.txt").write_text("nested")
+    (source / "discard-folder" / "link").symlink_to(home / "report.txt")
+    wait_for(lambda: status()["visible"] == 2, "Purge fixtures visible")
+    ctl("select", "delete-me.txt")
+    wait_for(lambda: status()["inspector"], "Show single-item inspector")
+    drag(first, (854, 280), (814, 280))
+    wait_for(lambda: status()["inspectorWidth"] == 306, "Resize inspector")
+    click(first, 1040, 79)
+    click(first, 962, 254)
+    key(first, "Down", "Return")
+    wait_file(opened)
+    assert opened.read_text().strip() == str(source / "delete-me.txt"), "Inspector alternative app"
+    click(first, 1070, 360, 3)
+    key(first, "Escape")
+    wait_for(lambda: not status()["selected"], "Right click on the inspector opened a context menu")
+    ctl("select", "delete-me.txt")
+    key(first, "F4")
+    assert not status()["inspector"]
+    ctl("select", "discard-folder")
+    assert status()["inspector"], "Automatic mode did not resume after selection changed"
+    ctl("go", str(sibling))
+    wait_for(lambda: status()["location"] == str(sibling), "Open another folder")
+    assert status()["view"] == "details" and status()["sort"] == "name" and not status()["descending"]
+    run(BIN, "--reuse", source)
+    wait_for(lambda: status()["location"] == str(source), "Reuse controlling window")
+    assert windows() == {first}
+    assert status()["view"] == "compact" and status()["sort"] == "modified" and status()["descending"]
+    b = start(BIN, sibling)
+    second = wait_for(lambda: next(iter(windows() - {first}), None), "Open a second window")
+    assert status()["location"] == str(source)
+    click(second, 1055, 26)
+    key(second, *["Down"] * 7, "Return")
+    assert not saved_state().getboolean("layout", "auto-inspector")
+    key(second, "ctrl+n")
+    third = wait_for(lambda: next(iter(windows() - {first, second}), None), "New window shortcut")
+    b.terminate()
+    assert b.wait(timeout=5) == 0
+    ctl("action", "hidden")
+    ctl("select", "delete-me.txt", ".also-delete", "discard-folder")
+    ctl("action", "trash")
+    wait_for(lambda: not list(source.iterdir()), "Move purge fixtures to Trash")
+    ctl("go", "trash:///")
+    wait_for(lambda: status()["location"] == "trash:///" and len(rows()) >= 2, "Read Trash")
+    payload = Path(os.environ["XDG_DATA_HOME"]) / "Trash" / "files"
+    info = payload.parent / "info"
+    item = str(payload / "delete-me.txt")
+    ctl("select", item)
+    item_y = 103 + 30 * next(i for i, row in enumerate(rows()) if row["path"] == item)
+    click(first, 300, item_y, 3)
+    key(first, "Down", "Down", "Return", "Escape")
+    assert Path(item).is_file(), "Cancel deleted the selected item"
+    ctl("select", item)
+    key(first, "Delete")
+    click(first, 714, 392)
+    wait_for(lambda: not Path(item).exists(), "Confirm permanent deletion")
+    wait_for(lambda: not (info / "delete-me.txt.trashinfo").exists(), "Remove trash metadata")
+    if not status()["hidden"]:
+        ctl("action", "hidden")
+    expected = {str(payload / "discard-folder"), str(payload / ".also-delete")}
+    known = {r["path"] for r in rows()}
+    click(first, 922, 27)
+    key(first, "Escape")
+    assert (payload / "discard-folder").is_dir(), "Cancel emptied Trash"
+    # The host may have mounted volumes with unrelated trash. Only confirm an isolated Trash.
+    if known == expected and status()["visible"] == len(expected):
+        ctl("search", "discard-folder")
+        click(first, 922, 27)
+        click(first, 714, 392)
+        wait_for(lambda: not list(payload.iterdir()) and not list(info.iterdir()), "Empty all Trash, including filtered entries")
+        assert (home / "report.txt").is_file(), "Purge followed a symlink"
+    ctl("quit")
+    assert a.wait(timeout=5) == 0
+    wait_for(lambda: status()["location"] == str(sibling), "Surviving window took over the command socket")
+    assert third in windows()
+    assert status()["sidebarWidth"] == 264 and status()["inspectorWidth"] == 306
+    assert [p["name"] for p in json.loads(ctl("favorites"))][:3] == ["Camera", "Home", "Trash"]
+    assert not status()["autoInspector"], "Automatic inspector preference did not persist"
+    ctl("quit")
 
 
 def picked(win, filename):
@@ -280,6 +421,7 @@ def main():
         os.environ["G_DEBUG"] = "fatal-criticals"
         try:
             test_explorer(home)
+            test_windows_and_trash(home)
             test_picker(home)
             test_portal(home)
         finally:

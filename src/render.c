@@ -1,5 +1,5 @@
+#define DIRLANE_ICON_SVG
 #include "ui.h"
-#include "icons.h"
 
 #include <math.h>
 #include <string.h>
@@ -33,12 +33,6 @@ gboolean renderer_init(Renderer *r, const Settings *s, const cui_color *colors)
     pango_layout_set_single_paragraph_mode(r->layout, TRUE);
     r->font = pango_font_description_from_string(s->font);
     r->mono = pango_font_description_from_string(s->mono);
-    for (int i = 0; i < ICON_TOTAL; ++i)
-        for (int p = 0; p < 24 * 24; ++p) {
-            unsigned char *pixel = &r->icons[i][p * 4];
-            pixel[0] = pixel[1] = pixel[2] = 255;
-            pixel[3] = icon_alpha[i][p];
-        }
     r->images = g_hash_table_new_full(g_direct_hash, g_direct_equal, NULL, (GDestroyNotify)cairo_surface_destroy);
     r->cui = cui_create((cui_config){.width = s->width, .height = s->height, .max_elements = 12000,
                        .frame_bytes = 2 * 1024 * 1024, .measure_styled = measure, .measure_user = r});
@@ -52,6 +46,7 @@ void renderer_clear(Renderer *r)
     pango_font_description_free(r->mono);
     g_object_unref(r->layout);
     g_hash_table_unref(r->images);
+    for (int i = 0; i < ICON_TOTAL; ++i) cui_icon_state_destroy(&r->icons[i]);
 }
 
 float renderer_measure(Renderer *r, const char *text, float size, gboolean mono)
@@ -104,8 +99,15 @@ int renderer_hit_text(Renderer *r, const char *text, float size, int x)
 void renderer_icon(Renderer *r, cui_id id, int icon, cui_color color, float size)
 {
     if (icon < 0 || icon >= ICON_TOTAL) return;
+    cui_icon_state *state = &r->icons[icon];
+    if (!state->internal) {
+        cui_icon_state_init(state);
+        cui_icon_set_limits(state, (cui_icon_limits){.max_versions = 128, .max_cache_bytes = 8 * 1024 * 1024});
+        cui_icon_set_data(state, cui_string(icon_svg[icon]));
+    }
+    if (cui_icon_prepare(state, size, size, cui_icon_identity()) != CUI_ICON_OK) return;
     cui_paint_bitmap(r->cui, id, (cui_bitmap_paint){
-        .bitmap = {r->icons[icon], 24, 24, 24 * 4, 1}, .opacity = 1,
+        .bitmap = cui_icon_state_bitmap(state), .opacity = 1,
         .custom_tint = TRUE, .tint = color,
     }, (cui_box){.width = size, .height = size});
 }

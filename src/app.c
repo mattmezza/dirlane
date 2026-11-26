@@ -156,8 +156,7 @@ void app_submit(App *app)
             model_notice(app, "Enter a name for the favorite.");
             return;
         }
-        model_favorite(app, app->field_path, app->edit);
-        state_favorites(app);
+        state_favorite(app, app->field_path, app->edit);
     } else if (field == SAVE_NAME) {
         g_free(app->pick.name);
         app->pick.name = g_strdup(app->edit);
@@ -175,7 +174,7 @@ void app_submit(App *app)
 
 void app_escape(App *app)
 {
-    if (app->deferred || app->confirm_path) {
+    if (app->deferred || app->confirm_path || app->purge) {
         app_cancel_dialog(app);
         return;
     }
@@ -195,8 +194,7 @@ void app_escape(App *app)
     } else if (app->pick.mode != BROWSE) {
         app_quit(app, 1);
     } else {
-        g_hash_table_remove_all(app->selected);
-        g_clear_pointer(&app->cursor, g_free);
+        model_clear_selection(app);
         model_notice(app, NULL);
     }
 }
@@ -205,6 +203,7 @@ void app_cancel_dialog(App *app)
 {
     g_clear_pointer(&app->deferred, job_free);
     g_clear_pointer(&app->confirm_path, g_free);
+    g_clear_pointer(&app->purge, job_free);
     app->dirty = TRUE;
 }
 
@@ -464,6 +463,34 @@ typedef struct {
     gboolean mounting;
 } MountRequest;
 
+void app_trash_confirm(App *app, gboolean empty)
+{
+    if (app->pick.mode != BROWSE || g_strcmp0(app->location, TRASH) ||
+        app->pending_location || app->job || app->purge) return;
+    Job *job = job_new(PURGE, NULL, NULL, SKIP);
+    job->purge = g_ptr_array_new_with_free_func(trash_item_free);
+    for (guint i = 0; i < app->entries->len; ++i) {
+        Entry *entry = app->entries->pdata[i];
+        if (!empty && !g_hash_table_contains(app->selected, entry->path)) continue;
+        TrashItem *item = g_new(TrashItem, 1);
+        *item = (TrashItem){g_strdup(entry->trash_info), entry->inode, entry->device};
+        g_ptr_array_add(job->purge, item);
+        g_ptr_array_add(job->paths, g_strdup(entry->path));
+    }
+    if (!job->paths->len) {
+        job_free(job);
+        return;
+    }
+    app->purge = job;
+    app->empty_trash = empty;
+    app->dirty = TRUE;
+}
+
+void app_trash_delete(App *app)
+{
+    if (app->purge) job_start(app, g_steal_pointer(&app->purge));
+}
+
 static void mount_done(GObject *source, GAsyncResult *result, gpointer data)
 {
     MountRequest *request = data;
@@ -571,8 +598,33 @@ void app_reveal(App *app, const char *value, gboolean properties)
         app->selection_after = g_strdup(path);
         model_load(app, parent, TRUE);
     }
-    if (properties) app->inspector = TRUE;
+    if (properties && !app->auto_inspector) app->inspector = TRUE;
     g_free(parent); g_free(path);
+    app->dirty = TRUE;
+}
+
+gboolean app_show_inspector(const App *app)
+{
+    if (!app->auto_inspector) return app->inspector;
+    if (app->inspector_override >= 0) return app->inspector_override;
+    return g_hash_table_size(app->selected) == 1;
+}
+
+void app_toggle_auto_inspector(App *app)
+{
+    app->inspector = app_show_inspector(app);
+    app->auto_inspector = !app->auto_inspector;
+    app->inspector_override = -1;
+    state_write(app, SAVE_AUTO_INSPECTOR, NAME);
+    app->dirty = TRUE;
+}
+
+void app_set_zoom(App *app, int zoom)
+{
+    zoom = CLAMP(zoom, 60, 200);
+    if (app->zoom == zoom) return;
+    app->zoom = zoom;
+    app->data_scroll = 0;
     app->dirty = TRUE;
 }
 
@@ -617,11 +669,11 @@ void app_action(App *app, Action action)
             GPtrArray *selection = model_selection(app);
             if (selection->len) job_start(app, job_new(REMOVE, NULL, selection, SKIP));
             else g_ptr_array_unref(selection);
-        }
+        } else app_trash_confirm(app, FALSE);
         break;
     case ACT_RENAME:
         if (browsing(app)) {
-            Entry *entry = model_cursor(app);
+            Entry *entry = model_single_selection(app);
             if (g_hash_table_size(app->selected) > 1) bulk_start(app);
             else if (entry) app_field(app, RENAME, entry->label, entry->path);
         }
@@ -639,30 +691,37 @@ void app_action(App *app, Action action)
     case ACT_PASTE: if (browsing(app)) host_paste(app->host); break;
     case ACT_HIDDEN:
         app->hidden = !app->hidden;
-        model_filter(app); model_places(app); state_write(app);
+        model_filter(app); state_write(app, SAVE_HIDDEN, NAME);
         break;
     case ACT_DETAILS: case ACT_ICONS: case ACT_COMPACT:
         app->view = action - ACT_DETAILS;
         app->data_scroll = 0;
-        state_write(app);
+        state_write(app, SAVE_VIEW, NAME);
         break;
     case ACT_ZOOM_IN: case ACT_ZOOM_OUT: case ACT_ZOOM_RESET:
-        app->zoom = action == ACT_ZOOM_RESET ? app->config.zoom :
-                    CLAMP(app->zoom + (action == ACT_ZOOM_IN ? 10 : -10), 60, 200);
-        app->data_scroll = 0;
-        state_write(app);
+        app_set_zoom(app, action == ACT_ZOOM_RESET ? app->config.zoom :
+                          app->zoom + (action == ACT_ZOOM_IN ? 10 : -10));
+        state_write(app, SAVE_ZOOM, NAME);
         break;
-    case ACT_INFO: app->inspector = !app->inspector; state_write(app); break;
-    case ACT_THUMBS: app->thumbs = !app->thumbs; state_write(app); break;
+    case ACT_INFO:
+        if (app->auto_inspector) app->inspector_override = !app_show_inspector(app);
+        else {
+            app->inspector = !app->inspector;
+            state_write(app, SAVE_INSPECTOR, NAME);
+        }
+        break;
+    case ACT_THUMBS: app->thumbs = !app->thumbs; state_write(app, SAVE_THUMBS, NAME); break;
     case ACT_PREVIEW: {
-        Entry *entry = model_cursor(app);
-        if (entry) run(app, app->config.preview, app->location, entry->path);
+        Entry *entry = model_single_selection(app);
+        if (entry && !entry->directory) run(app, app->config.preview, browsing(app) ? app->location : NULL, entry->path);
         break;
     }
     case ACT_SELECT_ALL: model_select_all(app); break;
     case ACT_NEW_WINDOW: {
-        const char *argv[] = {executable, "--new-window", app->location ? app->location : app->config.home, NULL};
-        app_spawn(argv, NULL, app);
+        const char *path = app->location ? app->location : app->config.home;
+        const char *argv[] = {executable, "--new-window", "--config", app->config_path, "--", path, NULL};
+        const char *defaults[] = {executable, "--new-window", "--", path, NULL};
+        app_spawn(app->config_path ? argv : defaults, NULL, app);
         break;
     }
     case ACT_UNDO: undo(app); break;

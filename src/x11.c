@@ -76,9 +76,9 @@ struct Host {
     Ipc ipc;
     guint events, ipc_source, ticker, sigterm, sigint;
     Time time;
-    gint64 drag_expires, frame_at;
+    gint64 drag_expires, frame_at, next_ipc_attempt;
     int drop_x, drop_y;
-    gboolean drop_ok, drop_move, drag_ok, drag_move, drag_dropped, inside, mapped, text_paste;
+    gboolean drop_ok, drop_move, drag_ok, drag_move, drag_dropped, inside, mapped, text_paste, ipc_enabled;
 };
 
 static int tolerate_window_errors(Display *d, XErrorEvent *event)
@@ -602,7 +602,11 @@ static void keypress(Host *h, XKeyEvent *e)
     if (key==NoSymbol) key=plain;
     unsigned mods=e->state&(ControlMask|ShiftMask|Mod1Mask|Mod4Mask);
     h->time=e->time;
-    if (h->app->field==NORMAL&&!h->app->bulk&&!h->app->deferred&&!h->app->confirm_path&&
+    if (ui_menu_active(h->app->ui)) {
+        ui_key(h->app->ui,key,mods,input,n);
+        return;
+    }
+    if (h->app->field==NORMAL&&!h->app->bulk&&!h->app->deferred&&!h->app->confirm_path&&!h->app->purge&&
         match_binding(h,key,plain,mods,FALSE)) return;
     if (h->app->field!=NORMAL&&match_binding(h,key,plain,mods,TRUE)) return;
     ui_key(h->app->ui,key,mods,input,n);
@@ -707,11 +711,25 @@ static gboolean ready(int fd, GIOCondition flags, gpointer data)
     return G_SOURCE_CONTINUE;
 }
 
+static gboolean message(int, GIOCondition, gpointer);
+
+static void register_ipc(Host *h, gint64 now)
+{
+    h->next_ipc_attempt=now+1000000;
+    if (ipc_init(&h->ipc)&&ipc_listen(&h->ipc))
+        h->ipc_source=g_unix_fd_add(h->ipc.server,G_IO_IN,message,h);
+}
+
 static gboolean tick(gpointer data)
 {
     Host *h=data;
     drain(h);
     gint64 now=g_get_monotonic_time();
+    if (h->ipc_enabled&&!h->ipc_source&&now>=h->next_ipc_attempt) register_ipc(h,now);
+    if (h->app->notice_until&&now>=h->app->notice_until) {
+        h->app->notice_until=0;
+        h->app->dirty=TRUE;
+    }
     if (h->drag_dropped&&now>=h->drag_expires) host_drag_cancel(h);
     if (h->receive.bytes&&now>=h->receive.expires) {
         if (h->receive.drop) complete_drop(h,FALSE);
@@ -789,7 +807,7 @@ static void setup_properties(Host *h)
 
 int host_run(App *a, gboolean primary)
 {
-    Host h={.app=a,.ipc={.server=-1,.lock=-1}};
+    Host h={.app=a,.ipc={.server=-1,.lock=-1},.ipc_enabled=primary};
     h.dpy=XOpenDisplay(NULL);
     if (!h.dpy) {
         g_printerr("dirlane: cannot open the X11 display\n");
@@ -839,8 +857,7 @@ int host_run(App *a, gboolean primary)
     h.cursors[2]=XCreateFontCursor(h.dpy,XC_xterm);
     h.window_surface=cairo_xlib_surface_create(h.dpy,h.window,DefaultVisual(h.dpy,h.screen),h.width,h.height);
     resize(&h,h.width,h.height);
-    if (primary&&ipc_init(&h.ipc)&&ipc_listen(&h.ipc))
-        h.ipc_source=g_unix_fd_add(h.ipc.server,G_IO_IN,message,&h);
+    if (primary) register_ipc(&h,g_get_monotonic_time());
     h.events=g_unix_fd_add(ConnectionNumber(h.dpy),G_IO_IN|G_IO_HUP|G_IO_ERR,ready,&h);
     h.ticker=g_timeout_add(28,tick,&h);
     h.sigterm=g_unix_signal_add(SIGTERM,stopped,&h);

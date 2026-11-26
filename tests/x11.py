@@ -116,11 +116,12 @@ def test_explorer(home):
     assert not saved_state().getboolean("layout", "auto-inspector")
     drag(win, (489, 70), (550, 70))
     group = "folder " + home.as_uri()
-    assert saved_state().getint(group, "name") == 326
+    wait_for(lambda: saved_state().getint(group, "name", fallback=0) == 326, "Persist resized Name column")
     drag(win, (274, 103), (100, 107))
     wait_for(lambda: any(p["name"] == "Camera" for p in json.loads(ctl("favorites"))), "Drag to favorites")
     drag(win, (100, 162), (80, 98))
-    assert [p["name"] for p in json.loads(ctl("favorites"))] == ["Camera", "Home", "Trash"]
+    wait_for(lambda: [p["name"] for p in json.loads(ctl("favorites"))] == ["Camera", "Home", "Trash"],
+             "Reorder favorites")
     click(win, 100, 162, 3)
     key(win, "Down", "Down", "Return")
     typing(win, "Wastebasket")

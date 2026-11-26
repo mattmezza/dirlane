@@ -12,7 +12,7 @@ The installer verifies the release checksum and installs the executable to `~/.l
 curl -fsSL https://raw.githubusercontent.com/mattmezza/dirlane/main/install.sh | sh
 ```
 
-Pass `-s -- v0.1.0` after `sh` to install a specific release. Set `DIRLANE_INSTALL_DIR` to choose an alternate binary directory. Releases include statically linked x86-64 and AArch64 binaries.
+Pass `-s -- v0.2.0` after `sh` to install a specific release. Set `DIRLANE_INSTALL_DIR` to choose an alternate binary directory. Releases include statically linked x86-64 and AArch64 binaries.
 
 For a source build, install a C compiler, Make, pkg-config, and the development packages for X11, Cairo with Xlib, Pango, Fontconfig, GLib/GIO, libarchive, and libwebp. The Makefile uses the vendored CUI revision.
 
@@ -26,28 +26,36 @@ For a user install from source, run `make clean install PREFIX="$HOME/.local"`. 
 
 ## Browse and manage files
 
-Run `dirlane`, `dirlane ~/Downloads`, or `dirlane --reveal ~/Downloads/report.pdf`. Use `--new-window` for a second independent window. Details view supports configurable columns and drag-to-resize headers. Icons view shows image thumbnails. Compact view packs filenames into columns. The hidden-by-default inspector has Details and Preview tabs.
+Run `dirlane` or `dirlane ~/Downloads` to open a window. Repeat the command or press **Ctrl+N** to open another. Use `--reuse` to navigate an existing window. `dirlane --reveal ~/Downloads/report.pdf` selects the file in the window that handles commands. Add `--new-window` to reveal it separately.
+
+Details view has configurable, resizable columns. Icons view shows image thumbnails. Compact view packs filenames into columns. Drag either sidebar divider to resize it. The inspector opens automatically for a single selection. Its Preview tab can open the file in View or let you choose another app. Turn off **Automatic inspector** in the View menu to control the panel with **F4**.
 
 | Shortcut | Action |
 | --- | --- |
-| **Ctrl+L**, **/** | Edit the path, or fuzzy-search the current folder. |
+| **Ctrl+L**, **/** | Edit the path, or fuzzy-search the current folder. Use **Ctrl+←/→** to move by word. |
 | **Alt+←/→**, **Alt+↑** | Go back, forward, or up to the parent. |
 | **Shift+←/→/↑/↓**, **Ctrl+click** | Extend the selection or toggle individual items. |
-| **Ctrl+1/2/3**, **Ctrl+±**, **Ctrl+0** | Switch view, zoom, or reset zoom. |
+| **Ctrl+1/2/3**, **Ctrl+±**, **Ctrl+0** | Switch view, zoom, or reset zoom. You can also drag the status-bar slider or click the percentage to reset. |
 | **Ctrl+H**, **Ctrl+T**, **F4**, **Space** | Toggle hidden files, thumbnails, the inspector, or open a preview in View. |
 | **Ctrl+X/C/V**, **Ctrl+Shift+C** | Cut, copy, paste, or copy the selected paths as text. |
 | **Delete** or **Backspace**, **Ctrl+Z** | Move selected items to Trash, or undo the last Trash move or bulk rename. |
 | **Shift+Enter**, **Ctrl+Shift+N** | Rename the selection, or create and name a folder in place. |
 
-Drag a folder onto Favorites to pin it. Right-click a favorite to rename or remove it. Right-click a ZIP, TAR, TAR.GZ, or GZ file to extract it here or choose a destination. Cut and copy work across apps using the X11 clipboard. Drag files between folders and other X11 apps. Hold **Shift** while dragging to request a move. Open Trash to restore items to their original locations.
+Drag a folder onto Favorites to pin it. Drag a favorite up or down to reorder it. Right-click a favorite to rename or remove it. Right-click a ZIP, TAR, TAR.GZ, or GZ file to extract it here or choose a destination. Right-click an empty part of the file listing for **Sort by…**. Cut and copy work across apps using the X11 clipboard. Hold **Shift** while dragging files to request a move.
 
-Bulk rename previews new names in the current sort order. Add a counter or a fixed-length random ID before or after the stem, and click any proposed name to edit it. The preview flags collisions before applying the batch.
+The status bar shows the count and size of visible items or the current selection, plus free space. Folder totals use files directly in the listing. In Trash, use **Restore** to put items back, **Delete permanently…** for the selection, or **Empty Trash…** for all items, including ones hidden by a filter. Permanent deletion asks for confirmation.
+
+Bulk rename opens a dialog over the current folder. It previews names in the current sort order. Add a counter or a fixed-length random ID before or after the stem, and click any proposed name to edit it. The preview flags collisions before applying the batch.
 
 The Devices section of the sidebar can mount local disks when UDisks is installed. System volumes may require authorization.
 
-| Icon view | Bulk rename |
+| Icon view and preview | Bulk rename dialog |
 | --- | --- |
-| ![Icon view with image thumbnails and Heroicons file icons](screenshots/icons.webp) | ![Bulk rename with counters, affixes, and an editable preview](screenshots/rename.webp) |
+| ![Icons view with image thumbnails and the Open in View and Open in options in the inspector](screenshots/icons.webp) | ![Bulk rename dialog over the file listing with an editable before-and-after preview](screenshots/rename.webp) |
+
+![Compact view at 200% zoom with two files selected, showing the Trash actions](screenshots/trash.webp)
+
+The NASA Image and Video Library provided the [Apollo 8](https://images.nasa.gov/details/as08-14-2383), [Apollo 11](https://images.nasa.gov/details/as11-40-5903), [Apollo 17](https://images.nasa.gov/details/as17-148-22727), and [STS-41B](https://images.nasa.gov/details/s84-27017) photos in the screenshots.
 
 ## Pick files and integrate with the desktop
 
@@ -60,7 +68,7 @@ dirlane ctl reveal ~/Downloads/report.pdf
 dirlane ctl help
 ```
 
-The command socket is private to your user and display. `dirlane --socket` prints its path. The `SOCK_SEQPACKET` protocol takes NUL-terminated arguments in one packet and replies with ASCII `0` or `1` followed by the result or error. `ctl status`, `list`, `selection`, `favorites`, and `bulk plan` return JSON.
+The command socket is private to your user and display. `dirlane --socket` prints its path. One browsing window handles commands at a time. When it closes, another open window takes over. The `SOCK_SEQPACKET` protocol takes NUL-terminated arguments in one packet and replies with ASCII `0` or `1` followed by the result or error. `ctl status`, `list`, `selection`, `favorites`, and `bulk plan` return JSON.
 
 **Launch** finds Dirlane through its desktop entry. To reveal the selected file result in Dirlane with **Alt+Enter**, put `reveal-command=dirlane --reveal` in Launch's `[files]` section. You can also add a `[workflow Dirlane]` group with `command=dirlane`.
 
@@ -79,12 +87,12 @@ The folder handler, D-Bus file manager, and FileChooser portal can be enabled in
 
 The annotated [config.ini](config.ini) lists every default. Copy it to `${XDG_CONFIG_HOME:-$HOME/.config}/dirlane/config.ini`. Dirlane uses the live Xresources palette at startup, with `dirlane.*` overrides and `mwm.*` fallbacks. INI overrides win. The defaults use Geist for text and Geist Mono for numbers and compact labels.
 
-Dirlane saves resized columns, view settings, and favorites added through the UI under `${XDG_STATE_HOME:-$HOME/.local/state}/dirlane/`. Set `remember-layout=false` to always open with the configured layout and `remember-favorites=false` to always start with the configured favorites.
+The INI supplies the starting layout for every folder. Dirlane remembers each folder's view, sort, column widths, zoom, hidden files, and thumbnail settings under `${XDG_STATE_HOME:-$HOME/.local/state}/dirlane/`. Sidebar widths and favorites are shared across folders. Set `remember-layout=false` to start each folder with the configured layout, and `remember-favorites=false` to start each window with the configured favorites. The Home and Refresh toolbar buttons are off by default. Enable them under `[toolbar]` or use **Alt+Home** and **F5**.
 
 ## Develop and release
 
 Run `make check` with Xvfb, xdotool, xclip, D-Bus, and Python 3 installed. It exercises the X11 window, file operations, script picker, and FileChooser backend. The model and CUI renderer are separate from the X11 window and selection protocols so a Wayland host can reuse them.
 
-`make release name=v0.1.0` creates a draft for the pushed commit and dispatches the release workflow. GitHub Actions builds and tests each static executable before attaching it, its checksum, the installer bundle, and the relinking materials, then publishes the release.
+`make release name=v0.2.0` creates a draft for the pushed commit and dispatches the release workflow. GitHub Actions builds and tests each static executable before attaching it, its checksum, the installer bundle, and the relinking materials, then publishes the release.
 
 [MIT](LICENSE).

@@ -84,7 +84,7 @@ static GPtrArray *enumerate(const char *path, GCancellable *cancel, GError **err
         e->mode = g_file_info_get_attribute_uint32(info, G_FILE_ATTRIBUTE_UNIX_MODE);
         e->owner = g_strdup(g_file_info_get_attribute_string(info, G_FILE_ATTRIBUTE_OWNER_USER));
         e->symlink = g_file_info_get_is_symlink(info);
-        e->link = g_strdup(g_file_info_get_symlink_target(info));
+        e->link = e->symlink ? g_strdup(g_file_info_get_symlink_target(info)) : NULL;
         e->directory = g_file_info_get_file_type(info) == G_FILE_TYPE_DIRECTORY ||
                        (e->symlink && g_file_test(e->path, G_FILE_TEST_IS_DIR));
         e->content_type = e->directory ? g_strdup("inode/directory") :
@@ -300,6 +300,11 @@ static void scan_done(GObject *source, GAsyncResult *result, gpointer data)
     if (a->selection_after) {
         model_select_path(a, a->selection_after, FALSE);
         g_clear_pointer(&a->selection_after, g_free);
+    }
+    if (a->reveal_after) {
+        for (guint i = 0; i < a->reveal_after->len; ++i)
+            model_select_path(a, a->reveal_after->pdata[i], i > 0);
+        g_clear_pointer(&a->reveal_after, g_ptr_array_unref);
     }
     model_places(a);
 out:
@@ -707,7 +712,7 @@ void model_clear(App *a)
     g_ptr_array_unref(a->undo);
     g_hash_table_unref(a->selected); g_hash_table_unref(a->expanded);
     g_ptr_array_unref(a->outputs);
-    if (a->portal_result) g_string_free(a->portal_result, TRUE);
+    g_clear_pointer(&a->reveal_after, g_ptr_array_unref);
     g_clear_pointer(&a->bulk, g_ptr_array_unref);
     if (a->deferred) job_free(a->deferred);
     g_free(a->state_path); g_free(a->location); g_free(a->pending_location);

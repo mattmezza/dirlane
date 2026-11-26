@@ -60,7 +60,7 @@ typedef struct {
     Mode mode;
     gboolean multiple, modal, existing_save;
     char *title, *accept, *name, *parent, *location;
-    GVariant *filters, *current_filter, *choices;
+    GVariant *filters, *current_filter, *choices, *files;
     GHashTable *choice_values;
     int filter;
 } Pick;
@@ -116,9 +116,11 @@ typedef struct {
     Job *job;
     Job *deferred;
     char *state_path;
-    GPtrArray *outputs;
-    GString *portal_result;
-    gboolean quitting, close_after_job;
+    GPtrArray *outputs, *reveal_after;
+    gboolean portal_result;
+    gboolean quitting, close_after_job, creating, session_state;
+    dev_t new_dev;
+    ino_t new_ino;
 } App;
 
 extern const char *const view_names[VIEW_COUNT], *const column_names[COLUMN_COUNT];
@@ -165,6 +167,10 @@ void app_open_with(App *, Entry *, GAppInfo *);
 void app_accept(App *);
 void app_quit(App *, int);
 void app_extract_to(App *);
+void app_archive(App *, const char *, GPtrArray *);
+void app_restore(App *, GPtrArray *);
+void app_job_policy(App *, Conflict);
+void app_cancel_dialog(App *);
 void app_toggle_mount(App *, const char *);
 void app_paste_paths(App *, GPtrArray *, gboolean, const char *);
 void app_reveal(App *, const char *, gboolean);
@@ -190,7 +196,7 @@ void host_copy(Host *, const GPtrArray *, gboolean, gboolean);
 void host_paste(Host *);
 void host_text_paste(Host *);
 void host_raise(Host *);
-void host_window_info(Host *, const char *, gboolean);
+char *host_parent_id(Host *);
 void host_drag(Host *, const GPtrArray *);
 void host_drag_cancel(Host *);
 
@@ -199,6 +205,7 @@ gboolean pick_from_variant(Pick *, const char *, char **);
 void pick_clear(Pick *);
 gboolean pick_match(const Pick *, const Entry *);
 void pick_result(App *);
+char *pick_folder(Pick *, const char *);
 char *command(App *, int, const char *const *, gboolean *);
 
 #endif

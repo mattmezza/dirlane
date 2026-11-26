@@ -1,0 +1,16 @@
+[Desktop Entry]
+Name=Dirlane
+GenericName=File Manager
+Comment=Browse, organize, and pick files
+Exec=@EXEC@ %U
+Icon=io.github.mattmezza.dirlane
+Terminal=false
+Type=Application
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+StartupWMClass=Dirlane
+Actions=NewWindow;
+
+[Desktop Action NewWindow]
+Name=New Window
+Exec=@EXEC@ --new-window

@@ -704,7 +704,7 @@ void bulk_rebuild(App *app, gboolean randomize)
         if (app->bulk_keep_ext) separate_name(r->source_name, &ext, &len);
         g_free(r->name);
         r->name = g_strdup_printf("%s%s%.*s%s%s%s", app->bulk_prefix, app->bulk_before ? suffix : "",
-                                  (int)len, app->bulk_after && (*n || *r->random) ? "-" : "",
+                                  (int)len, r->source_name, app->bulk_after && (*n || *r->random) ? "-" : "",
                                   app->bulk_after ? n : "", app->bulk_after ? r->random : "");
         char *joined = g_strconcat(r->name, app->bulk_suffix, ext, NULL);
         g_free(r->name);

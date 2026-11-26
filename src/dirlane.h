@@ -1,0 +1,204 @@
+#ifndef DIRLANE_H
+#define DIRLANE_H
+
+#include <gio/gio.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/types.h>
+
+#define APP_ID "io.github.mattmezza.dirlane"
+#define TRASH "trash:///"
+#define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+
+typedef enum { DETAILS, ICONS, COMPACT, VIEW_COUNT } View;
+typedef enum { NAME, SIZE, TYPE, MODIFIED, CREATED, PERMISSIONS, OWNER, COLUMN_COUNT } Column;
+typedef enum { BROWSE, OPEN_FILE, OPEN_FOLDER, SAVE_FILE, EXTRACT_FOLDER } Mode;
+typedef enum { NORMAL, LOCATION, SEARCH, RENAME, NEW_FOLDER, FAVORITE_NAME, SAVE_NAME, BULK_EDIT } Field;
+typedef enum { COPY, MOVE, REMOVE, RESTORE, EXTRACT, BULK_RENAME } Operation;
+typedef enum { SKIP, KEEP_BOTH, REPLACE } Conflict;
+typedef enum {
+    ACT_BACK, ACT_FORWARD, ACT_UP, ACT_HOME, ACT_REFRESH, ACT_TERMINAL,
+    ACT_NEW, ACT_LOCATION, ACT_SEARCH, ACT_TRASH, ACT_RENAME, ACT_COPY, ACT_CUT,
+    ACT_PASTE, ACT_COPY_PATH, ACT_HIDDEN, ACT_DETAILS, ACT_ICONS, ACT_COMPACT,
+    ACT_ZOOM_IN, ACT_ZOOM_OUT, ACT_ZOOM_RESET, ACT_INFO, ACT_PREVIEW, ACT_SELECT_ALL,
+    ACT_NEW_WINDOW, ACT_UNDO, ACT_THUMBS, ACT_COUNT
+} Action;
+typedef enum { BG, SIDEBAR, SURFACE, TEXT, MUTED, LINE, ACCENT, ON_ACCENT, ERROR_COLOR, COLOR_COUNT } Color;
+
+typedef struct {
+    char *font, *mono, *terminal, *preview, *home, *root, *date_format, *size_unit;
+    char *colors[COLOR_COUNT], *keys[ACT_COUNT];
+    GKeyFile *ini;
+    int width, height, radius, sidebar_width, inspector_width, font_size, mono_size;
+    int zoom, thumbnail_limit, double_click;
+    View view;
+    Column columns[COLUMN_COUNT], sort;
+    int column_count, widths[COLUMN_COUNT];
+    Conflict conflict;
+    gboolean descending, dirs_first, hidden, thumbnails, inspector, animate, ask_conflicts;
+    gboolean remember_layout, remember_favorites, show_mounts, show_sidebar;
+    gboolean home_button, up_button, history_buttons, terminal_button, new_button;
+} Settings;
+
+typedef struct {
+    char *path, *name, *label, *folded, *collation, *content_type, *type, *owner, *link;
+    char *original, *trash_info, *deleted;
+    guint64 size;
+    gint64 modified, created;
+    mode_t mode;
+    gboolean directory, symlink, hidden;
+    int score;
+} Entry;
+
+typedef struct {
+    char *path, *label, *device;
+    int depth;
+    gboolean fixed, mount, expanded, can_mount;
+} Place;
+
+typedef struct {
+    Mode mode;
+    gboolean multiple, modal, existing_save;
+    char *title, *accept, *name, *parent, *location;
+    GVariant *filters, *current_filter, *choices;
+    GHashTable *choice_values;
+    int filter;
+} Pick;
+
+typedef struct {
+    char *path, *source_name, *name, *random, *problem;
+} Rename;
+
+typedef struct {
+    Operation kind;
+    char *target, *origin;
+    GPtrArray *paths, *trash_records, *rename;
+    Conflict conflict;
+    GCancellable *cancel;
+    GMutex lock;
+    char *current;
+    guint64 bytes, total;
+    unsigned done, failed;
+    char *error;
+} Job;
+
+typedef struct Host Host;
+typedef struct Ui Ui;
+typedef struct {
+    Settings config;
+    Pick pick;
+    Host *host;
+    Ui *ui;
+    GMainLoop *loop;
+    char *location, *pending_location, *selection_after, *cursor, *anchor;
+    char *notice, *query, *field_path, *confirm_path;
+    GPtrArray *entries, *visible, *favorites, *places, *history, *undo;
+    GHashTable *selected, *expanded;
+    GPtrArray *monitors;
+    GVolumeMonitor *volumes;
+    GObject *mount_monitor;
+    GCancellable *scan_cancel;
+    unsigned load_serial, scans, refresh_source;
+    guint64 free_bytes;
+    gboolean free_known;
+    int history_at, result, data_scroll, side_scroll, inspector_tab;
+    View view;
+    Column sort;
+    gboolean descending, hidden, thumbs, inspector, sidebar, dirty, busy;
+    int zoom, column_widths[COLUMN_COUNT];
+    Field field;
+    char edit[8192];
+    gboolean focus_edit;
+    GPtrArray *bulk;
+    int bulk_start, bulk_digits, bulk_random, bulk_edit;
+    char bulk_prefix[256], bulk_suffix[256];
+    gboolean bulk_keep_ext, bulk_before, bulk_after;
+    Job *job;
+    Job *deferred;
+    char *state_path;
+    GPtrArray *outputs;
+    GString *portal_result;
+    gboolean quitting, close_after_job;
+} App;
+
+extern const char *const view_names[VIEW_COUNT], *const column_names[COLUMN_COUNT];
+extern const char *const column_labels[COLUMN_COUNT], *const action_names[ACT_COUNT];
+extern const char *const color_names[COLOR_COUNT], *const color_defaults[COLOR_COUNT];
+extern const char *executable;
+
+char *absolute(const char *, const char *);
+char *app_path(const char *, const char *, const char *);
+char *display_name(const char *);
+char *format_size(const Settings *, guint64);
+char *format_date(const Settings *, gint64);
+void settings_init(Settings *, const char *);
+void settings_clear(Settings *);
+void state_read(App *);
+void state_write(App *);
+
+void model_init(App *);
+void model_clear(App *);
+void model_load(App *, const char *, gboolean);
+void model_refresh(App *);
+void model_history(App *, int);
+void model_filter(App *);
+void model_places(App *);
+void model_expand(App *, const char *);
+void model_select(App *, int, gboolean, gboolean);
+void model_select_path(App *, const char *, gboolean);
+void model_select_all(App *);
+void model_move_cursor(App *, int, gboolean);
+Entry *model_entry(App *, const char *);
+Entry *model_cursor(App *);
+GPtrArray *model_selection(App *);
+void model_favorite(App *, const char *, const char *);
+void model_forget_favorite(App *, int);
+void model_sort(App *, Column);
+void model_notice(App *, const char *, ...) G_GNUC_PRINTF(2, 3);
+
+void app_action(App *, Action);
+void app_field(App *, Field, const char *, const char *);
+void app_submit(App *);
+void app_escape(App *);
+void app_open(App *, Entry *, gboolean);
+void app_open_with(App *, Entry *, GAppInfo *);
+void app_accept(App *);
+void app_quit(App *, int);
+void app_extract_to(App *);
+void app_toggle_mount(App *, const char *);
+void app_paste_paths(App *, GPtrArray *, gboolean, const char *);
+void app_reveal(App *, const char *, gboolean);
+void app_spawn(const char *const *, const char *, App *);
+
+Job *job_new(Operation, const char *, GPtrArray *, Conflict);
+void job_free(Job *);
+void job_start(App *, Job *);
+void job_cancel(App *);
+gboolean file_rename(const char *, const char *, char **, GError **);
+gboolean valid_name(const char *);
+gboolean archive_supported(const char *);
+Rename *rename_new(const char *, const char *);
+void rename_free(gpointer);
+void bulk_start(App *);
+void bulk_rebuild(App *, gboolean);
+gboolean bulk_validate(App *);
+void bulk_apply(App *);
+
+int host_run(App *, gboolean);
+void host_theme(Host *, Settings *);
+void host_copy(Host *, const GPtrArray *, gboolean, gboolean);
+void host_paste(Host *);
+void host_text_paste(Host *);
+void host_raise(Host *);
+void host_window_info(Host *, const char *, gboolean);
+void host_drag(Host *, const GPtrArray *);
+void host_drag_cancel(Host *);
+
+int portal_serve(gboolean);
+gboolean pick_from_variant(Pick *, const char *, char **);
+void pick_clear(Pick *);
+gboolean pick_match(const Pick *, const Entry *);
+void pick_result(App *);
+char *command(App *, int, const char *const *, gboolean *);
+
+#endif

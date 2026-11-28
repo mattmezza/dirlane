@@ -12,7 +12,7 @@ The installer verifies the release checksum and installs the executable to `~/.l
 curl -fsSL https://raw.githubusercontent.com/mattmezza/dirlane/main/install.sh | sh
 ```
 
-Pass `-s -- v0.2.1` after `sh` to install a specific release. Set `DIRLANE_INSTALL_DIR` to choose an alternate binary directory. Releases include statically linked x86-64 and AArch64 binaries.
+Pass `-s -- v0.2.2` after `sh` to install a specific release. Set `DIRLANE_INSTALL_DIR` to choose an alternate binary directory. Releases include statically linked x86-64 and AArch64 binaries.
 
 For a source build, install a C compiler, Make, pkg-config, and the development packages for X11, Cairo with Xlib, Pango, Fontconfig, GLib/GIO, libarchive, and libwebp. The Makefile uses the vendored CUI revision.
 
@@ -93,6 +93,6 @@ The INI supplies the starting layout for every folder. Dirlane remembers each fo
 
 Run `make check` with Xvfb, xdotool, xclip, D-Bus, and Python 3 installed. It exercises the X11 window, file operations, script picker, and FileChooser backend. The model and CUI renderer are separate from the X11 window and selection protocols so a Wayland host can reuse them.
 
-`make release name=v0.2.1` creates a draft for the pushed commit and dispatches the release workflow. GitHub Actions builds and tests each static executable before attaching it, its checksum, the installer bundle, and the relinking materials, then publishes the release.
+`make release name=v0.2.2` creates a draft for the pushed commit and dispatches the release workflow. GitHub Actions builds and tests each static executable before attaching it, its checksum, the installer bundle, and the relinking materials, then publishes the release.
 
 [MIT](LICENSE).

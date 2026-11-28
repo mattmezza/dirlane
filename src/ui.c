@@ -35,7 +35,7 @@ typedef struct {
     MenuKind kind;
     char *label, *key, *value;
     GAppInfo *handler;
-    int data;
+    int data, icon;
     gboolean active;
 } MenuItem;
 
@@ -954,11 +954,11 @@ static void menu_free(gpointer data)
     g_free(item);
 }
 
-static MenuItem *menu_add(Ui *u, MenuKind kind, const char *text, int data, gboolean active)
+static MenuItem *menu_add(Ui *u, MenuKind kind, const char *text, int glyph, int data, gboolean active)
 {
     MenuItem *item=g_new0(MenuItem,1);
     item->label=g_strdup(text);
-    item->kind=kind; item->data=data; item->active=active;
+    item->kind=kind; item->icon=glyph; item->data=data; item->active=active;
     g_ptr_array_add(u->menu,item);
     return item;
 }
@@ -977,14 +977,14 @@ static void view_menu(Ui *u, int x, int y)
 {
     App *a=u->app;
     menu_begin(u,x,y);
-    menu_add(u,MENU_ACTION,"Details",ACT_DETAILS,a->view==DETAILS);
-    menu_add(u,MENU_ACTION,"Icons",ACT_ICONS,a->view==ICONS);
-    menu_add(u,MENU_ACTION,"Compact",ACT_COMPACT,a->view==COMPACT);
-    menu_add(u,MENU_ACTION,"Show hidden files",ACT_HIDDEN,a->hidden);
-    menu_add(u,MENU_ACTION,"Show thumbnails",ACT_THUMBS,a->thumbs);
-    menu_add(u,MENU_SORT_BY,"Sort by…",-1,FALSE);
-    menu_add(u,MENU_AUTO_INSPECTOR,"Automatic inspector",0,a->auto_inspector);
-    if (a->pick.mode==BROWSE) menu_add(u,MENU_ACTION,"New window",ACT_NEW_WINDOW,FALSE);
+    menu_add(u,MENU_ACTION,"Details",I_LIST_BULLET,ACT_DETAILS,a->view==DETAILS);
+    menu_add(u,MENU_ACTION,"Icons",I_SQUARES_2X2,ACT_ICONS,a->view==ICONS);
+    menu_add(u,MENU_ACTION,"Compact",I_VIEW_COLUMNS,ACT_COMPACT,a->view==COMPACT);
+    menu_add(u,MENU_ACTION,"Show hidden files",I_EYE,ACT_HIDDEN,a->hidden);
+    menu_add(u,MENU_ACTION,"Show thumbnails",I_PHOTO,ACT_THUMBS,a->thumbs);
+    menu_add(u,MENU_SORT_BY,"Sort by…",I_BARS_ARROW_DOWN,-1,FALSE);
+    menu_add(u,MENU_AUTO_INSPECTOR,"Automatic inspector",I_INFORMATION_CIRCLE,0,a->auto_inspector);
+    if (a->pick.mode==BROWSE) menu_add(u,MENU_ACTION,"New window",I_WINDOW,ACT_NEW_WINDOW,FALSE);
 }
 
 static gboolean in_listing(Ui *u, int x, int y)
@@ -1008,8 +1008,12 @@ static gboolean selection_is_archives(App *a)
 static void sort_menu(Ui *u)
 {
     App *a=u->app;
-    for (int c=0;c<COLUMN_COUNT;++c) menu_add(u,MENU_SORT_BY,column_labels[c],c,(int)a->sort==c);
-    menu_add(u,MENU_SORT_DIRECTION,"Descending",0,a->descending);
+    static const int icons[COLUMN_COUNT] = {
+        [NAME]=I_TAG, [SIZE]=I_SCALE, [TYPE]=I_DOCUMENT, [MODIFIED]=I_CLOCK,
+        [CREATED]=I_CALENDAR, [PERMISSIONS]=I_LOCK_CLOSED, [OWNER]=I_USER
+    };
+    for (int c=0;c<COLUMN_COUNT;++c) menu_add(u,MENU_SORT_BY,column_labels[c],icons[c],c,(int)a->sort==c);
+    menu_add(u,MENU_SORT_DIRECTION,"Descending",I_ARROW_DOWN,0,a->descending);
 }
 
 static void context(Ui *u, Hit *item, int x, int y)
@@ -1019,13 +1023,14 @@ static void context(Ui *u, Hit *item, int x, int y)
     if (item && item->kind==BUTTON && item->data==ACT_INFO) {
         app_toggle_auto_inspector(a);
     } else if (item && item->kind==FAVORITE) {
-        menu_add(u,MENU_RENAME_FAVORITE,"Rename favorite…",0,FALSE)->key=g_strdup(item->path);
+        menu_add(u,MENU_RENAME_FAVORITE,"Rename favorite…",I_PENCIL_SQUARE,0,FALSE)->key=g_strdup(item->path);
         if (strcmp(item->path,TRASH))
-            menu_add(u,MENU_REMOVE_FAVORITE,"Remove favorite",0,FALSE)->key=g_strdup(item->path);
+            menu_add(u,MENU_REMOVE_FAVORITE,"Remove favorite",I_MINUS_CIRCLE,0,FALSE)->key=g_strdup(item->path);
     } else if (item&&(item->kind==PLACE||item->kind==MOUNT||item->kind==EXPAND)) {
         Place *p=a->places->pdata[item->data];
-        if (p->path) menu_add(u,MENU_ADD_FAVORITE,"Add to favorites",item->data,FALSE);
-        if (p->mount&&p->device) menu_add(u,MENU_UNMOUNT,p->path?"Unmount":"Mount",item->data,FALSE);
+        if (p->path) menu_add(u,MENU_ADD_FAVORITE,"Add to favorites",I_STAR,item->data,FALSE);
+        if (p->mount&&p->device)
+            menu_add(u,MENU_UNMOUNT,p->path?"Unmount":"Mount",p->path?I_ARROW_UP_TRAY:I_ARROW_DOWN_TRAY,item->data,FALSE);
     } else if (item&&item->kind==FILE_ROW) {
         int row=model_index(a,item->path);
         if (row<0) return;
@@ -1033,42 +1038,42 @@ static void context(Ui *u, Hit *item, int x, int y)
         if (!g_hash_table_contains(a->selected,e->path)) model_select(a,row,FALSE,FALSE);
         gboolean single=g_hash_table_size(a->selected)==1;
         if (!g_strcmp0(a->location,TRASH)) {
-            if (a->pick.mode==BROWSE) {
-                menu_add(u,MENU_RESTORE,"Restore",0,FALSE);
-                menu_add(u,MENU_DELETE_TRASH,"Delete permanently…",0,FALSE);
-            }
-            if (single) menu_add(u,MENU_ACTION,"Inspector",ACT_INFO,app_show_inspector(a));
+            if (a->pick.mode==BROWSE) menu_add(u,MENU_RESTORE,"Restore",I_ARROW_UTURN_LEFT,0,FALSE);
+            if (single)
+                menu_add(u,MENU_ACTION,"Inspector",I_INFORMATION_CIRCLE,ACT_INFO,app_show_inspector(a));
+            if (a->pick.mode==BROWSE) menu_add(u,MENU_DELETE_TRASH,"Delete permanently…",I_TRASH,0,FALSE);
             return;
         }
-        if (single) menu_add(u,MENU_OPEN,e->directory?"Open folder":"Open",0,FALSE);
+        if (single)
+            menu_add(u,MENU_OPEN,e->directory?"Open folder":"Open",e->directory?I_FOLDER_OPEN:I_ARROW_TOP_RIGHT_ON_SQUARE,0,FALSE);
         if (single && !e->directory && a->pick.mode==BROWSE) {
-            menu_add(u,MENU_WITH,"Open with…",0,FALSE)->key=g_strdup(e->path);
-            menu_add(u,MENU_ACTION,"Preview",ACT_PREVIEW,FALSE);
+            menu_add(u,MENU_WITH,"Open with…",I_RECTANGLE_GROUP,0,FALSE)->key=g_strdup(e->path);
+            menu_add(u,MENU_ACTION,"Preview",I_EYE,ACT_PREVIEW,FALSE);
         }
-        menu_add(u,MENU_ACTION,single?"Rename…":"Bulk rename…",ACT_RENAME,FALSE);
+        menu_add(u,MENU_ACTION,single?"Rename…":"Bulk rename…",I_PENCIL_SQUARE,ACT_RENAME,FALSE);
         if (a->pick.mode==BROWSE) {
-            menu_add(u,MENU_ACTION,"Cut",ACT_CUT,FALSE);
-            menu_add(u,MENU_ACTION,"Copy",ACT_COPY,FALSE);
+            menu_add(u,MENU_ACTION,"Cut",I_SCISSORS,ACT_CUT,FALSE);
+            menu_add(u,MENU_ACTION,"Copy",I_DOCUMENT_DUPLICATE,ACT_COPY,FALSE);
         }
-        if (single) menu_add(u,MENU_ACTION,"Copy path",ACT_COPY_PATH,FALSE);
-        if (single && e->directory) menu_add(u,MENU_ADD_FAVORITE,"Add to favorites",-1,FALSE);
+        if (single) menu_add(u,MENU_ACTION,"Copy path",I_LINK,ACT_COPY_PATH,FALSE);
+        if (single && e->directory) menu_add(u,MENU_ADD_FAVORITE,"Add to favorites",I_STAR,-1,FALSE);
         if (a->pick.mode==BROWSE && selection_is_archives(a)) {
-            menu_add(u,MENU_HERE,"Extract here",0,FALSE);
-            menu_add(u,MENU_EXTRACT_TO,"Extract in folder…",0,FALSE);
+            menu_add(u,MENU_HERE,"Extract here",I_ARCHIVE_BOX,0,FALSE);
+            menu_add(u,MENU_EXTRACT_TO,"Extract in folder…",I_FOLDER_OPEN,0,FALSE);
         }
-        if (a->pick.mode==BROWSE) menu_add(u,MENU_ACTION,"Move to Trash",ACT_TRASH,FALSE);
-        if (single) menu_add(u,MENU_ACTION,"Inspector",ACT_INFO,app_show_inspector(a));
+        if (single) menu_add(u,MENU_ACTION,"Inspector",I_INFORMATION_CIRCLE,ACT_INFO,app_show_inspector(a));
+        if (a->pick.mode==BROWSE) menu_add(u,MENU_ACTION,"Trash",I_TRASH,ACT_TRASH,FALSE);
     } else if (item && (item->kind==HEADER || item->kind==RESIZE)) {
         sort_menu(u);
     } else if (in_listing(u,x,y) && a->location) {
         if (strcmp(a->location,TRASH)) {
-            menu_add(u,MENU_ACTION,"New folder…",ACT_NEW,FALSE);
-            if (a->pick.mode==BROWSE) menu_add(u,MENU_ACTION,"Paste",ACT_PASTE,FALSE);
-            menu_add(u,MENU_ADD_FAVORITE,"Add this folder to favorites",-2,FALSE);
-            menu_add(u,MENU_ACTION,"Open in terminal",ACT_TERMINAL,FALSE);
+            menu_add(u,MENU_ACTION,"New folder…",I_FOLDER_PLUS,ACT_NEW,FALSE);
+            if (a->pick.mode==BROWSE) menu_add(u,MENU_ACTION,"Paste",I_CLIPBOARD_DOCUMENT,ACT_PASTE,FALSE);
+            menu_add(u,MENU_ADD_FAVORITE,"Add this folder to favorites",I_STAR,-2,FALSE);
+            menu_add(u,MENU_ACTION,"Open in terminal",I_COMMAND_LINE,ACT_TERMINAL,FALSE);
         }
-        menu_add(u,MENU_SORT_BY,"Sort by…",-1,FALSE);
-        menu_add(u,MENU_ACTION,"Refresh",ACT_REFRESH,FALSE);
+        menu_add(u,MENU_SORT_BY,"Sort by…",I_BARS_ARROW_DOWN,-1,FALSE);
+        menu_add(u,MENU_ACTION,"Refresh",I_ARROW_PATH,ACT_REFRESH,FALSE);
     }
 }
 
@@ -1086,12 +1091,12 @@ static void open_with_menu(Ui *u, const Entry *e, int x, int y, gboolean all)
         GAppInfo *info=it->data;
         if (!g_app_info_should_show(info) ||
             (all && !g_app_info_supports_files(info) && !g_app_info_supports_uris(info))) continue;
-        MenuItem *item=menu_add(u,MENU_APP,g_app_info_get_display_name(info),0,FALSE);
+        MenuItem *item=menu_add(u,MENU_APP,g_app_info_get_display_name(info),I_WINDOW,0,FALSE);
         item->handler=g_object_ref(info);
         item->key=g_strdup(e->path);
     }
     g_list_free_full(apps,g_object_unref);
-    if (!all) menu_add(u,MENU_OTHER_APPS,"Other applications…",0,FALSE)->key=g_strdup(e->path);
+    if (!all) menu_add(u,MENU_OTHER_APPS,"Other applications…",I_SQUARES_2X2,0,FALSE)->key=g_strdup(e->path);
     else if (!u->menu->len) model_notice(u->app,"No installed application can open files.");
 }
 
@@ -1103,7 +1108,7 @@ static void filter_menu(Ui *u, int x, int y)
         GVariant *pair=g_variant_get_child_value(p->filters,i);
         const char *name;
         g_variant_get_child(pair,0,"&s",&name);
-        menu_add(u,MENU_CHOOSE_FILTER,name,i,i==(gsize)p->filter);
+        menu_add(u,MENU_CHOOSE_FILTER,name,I_FUNNEL,i,i==(gsize)p->filter);
         g_variant_unref(pair);
     }
 }
@@ -1120,8 +1125,9 @@ static void choice_menu(Ui *u, int x, int y, int index)
     if (!g_variant_n_children(options)) {
         const char *values[]={"false","true"};
         const char *names[]={"Off","On"};
+        const int icons[]={I_MINUS_CIRCLE,I_PLUS_CIRCLE};
         for (int i=0;i<2;++i) {
-            MenuItem *row=menu_add(u,MENU_CHOOSE_CHOICE,names[i],0,!g_strcmp0(values[i],current));
+            MenuItem *row=menu_add(u,MENU_CHOOSE_CHOICE,names[i],icons[i],0,!g_strcmp0(values[i],current));
             row->key=g_strdup(key); row->value=g_strdup(values[i]);
         }
     } else {
@@ -1129,7 +1135,7 @@ static void choice_menu(Ui *u, int x, int y, int index)
         const char *id,*name;
         g_variant_iter_init(&iter,options);
         while (g_variant_iter_loop(&iter,"(&s&s)",&id,&name)) {
-            MenuItem *row=menu_add(u,MENU_CHOOSE_CHOICE,name,0,!g_strcmp0(id,current));
+            MenuItem *row=menu_add(u,MENU_CHOOSE_CHOICE,name,I_ADJUSTMENTS_HORIZONTAL,0,!g_strcmp0(id,current));
             row->key=g_strdup(key); row->value=g_strdup(id);
         }
     }
@@ -1153,10 +1159,13 @@ static void menu_display(Ui *u)
     for (int i=u->menu_scroll;i<u->menu_scroll+u->menu_rows;++i) {
         MenuItem *item=u->menu->pdata[i];
         cui_rect r=rect(x+6,y+6+(i-u->menu_scroll)*28,w-12,28);
+        gboolean danger=item->kind==MENU_DELETE_TRASH||(item->kind==MENU_ACTION && item->data==ACT_TRASH);
+        cui_color tone=col(u,danger?ERROR_COLOR:TEXT);
         if (i==u->menu_at||contains(r,u->px,u->py))
-            paint(u,r,mix(col(u,SURFACE),col(u,ACCENT),.17f),u->app->config.radius);
-        if (item->active) icon(u,x+13,r.y+7,15,I_CHECK,col(u,ACCENT));
-        label(u,rect(x+35,r.y,w-45,r.h),item->label,13,col(u,TEXT));
+            paint(u,r,mix(col(u,SURFACE),col(u,danger?ERROR_COLOR:ACCENT),.17f),u->app->config.radius);
+        icon(u,x+12,r.y+6,16,item->icon,tone);
+        if (item->active) icon(u,x+w-26,r.y+7,14,I_CHECK,col(u,ACCENT));
+        label(u,rect(x+35,r.y,w-(item->active?67:45),r.h),item->label,13,tone);
         hit(u,r,MENU_ITEM,i,NULL);
     }
     if ((int)u->menu->len>u->menu_rows) {

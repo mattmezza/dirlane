@@ -546,7 +546,7 @@ static void client_event(Host *h, XClientMessageEvent *e)
 {
     Atom type=e->message_type;
     if (type==h->a[WM_PROTOCOLS]&&(Atom)e->data.l[0]==h->a[WM_DELETE]) {
-        app_quit(h->app,h->app->pick.mode==BROWSE?0:1);
+        app_action(h->app,ACT_CLOSE_WINDOW);
     } else if (type==h->a[ENTER]) {
         h->drop_source=e->data.l[0];
         h->drop_ok=offers_uri(h,e);
@@ -572,16 +572,20 @@ static void client_event(Host *h, XClientMessageEvent *e)
     }
 }
 
-static gboolean match_binding(Host *h, KeySym key, KeySym key_without_shift, unsigned mods, gboolean safe_only)
+static gboolean match_binding(Host *h, KeySym key, KeySym key_without_shift, unsigned mods)
 {
+    App *app=h->app;
+    gboolean menu=ui_menu_active(app->ui);
+    gboolean editing=!menu&&app->field!=NORMAL;
+    gboolean normal=!menu&&!editing&&!app->bulk&&!app->deferred&&!app->confirm_path&&!app->purge;
     for (guint i=0;i<h->bindings->len;++i) {
         Binding *b=&g_array_index(h->bindings,Binding,i);
-        if (safe_only&&b->action!=ACT_LOCATION&&b->action!=ACT_SEARCH) continue;
+        gboolean edit_binding=editing&&(b->action==ACT_LOCATION||(b->action==ACT_SEARCH&&mods!=0));
+        if (!normal&&!edit_binding&&b->action!=ACT_CLOSE_WINDOW) continue;
         if ((key==b->key&&((mods==b->modifiers)||
             (key!=key_without_shift&&(mods&~ShiftMask)==b->modifiers))) ||
             (key_without_shift==b->key&&mods==b->modifiers)) {
-            if (safe_only&&(b->action==ACT_SEARCH&&mods==0)) return FALSE;
-            app_action(h->app,b->action);
+            app_action(app,b->action);
             return TRUE;
         }
     }
@@ -602,14 +606,7 @@ static void keypress(Host *h, XKeyEvent *e)
     if (key==NoSymbol) key=plain;
     unsigned mods=e->state&(ControlMask|ShiftMask|Mod1Mask|Mod4Mask);
     h->time=e->time;
-    if (ui_menu_active(h->app->ui)) {
-        ui_key(h->app->ui,key,mods,input,n);
-        return;
-    }
-    if (h->app->field==NORMAL&&!h->app->bulk&&!h->app->deferred&&!h->app->confirm_path&&!h->app->purge&&
-        match_binding(h,key,plain,mods,FALSE)) return;
-    if (h->app->field!=NORMAL&&match_binding(h,key,plain,mods,TRUE)) return;
-    ui_key(h->app->ui,key,mods,input,n);
+    if (!match_binding(h,key,plain,mods)) ui_key(h->app->ui,key,mods,input,n);
 }
 
 static void resize(Host *h, int width, int height)
@@ -752,7 +749,7 @@ static gboolean tick(gpointer data)
 static gboolean stopped(gpointer data)
 {
     Host *h=data;
-    app_quit(h->app,h->app->pick.mode==BROWSE?0:1);
+    app_action(h->app,ACT_CLOSE_WINDOW);
     return G_SOURCE_CONTINUE;
 }
 

@@ -638,10 +638,12 @@ void app_set_zoom(App *app, int zoom)
 
 void app_action(App *app, Action action)
 {
-    if (app->field != NORMAL && action != ACT_LOCATION && action != ACT_SEARCH)
-        end_create(app, TRUE);
-    if (action != ACT_RENAME && action != ACT_NEW && action != ACT_SEARCH && action != ACT_LOCATION)
-        end_field(app);
+    if (action != ACT_CLOSE_WINDOW) {
+        if (app->field != NORMAL && action != ACT_LOCATION && action != ACT_SEARCH)
+            end_create(app, TRUE);
+        if (action != ACT_RENAME && action != ACT_NEW && action != ACT_SEARCH && action != ACT_LOCATION)
+            end_field(app);
+    }
     switch (action) {
     case ACT_BACK: model_history(app, -1); break;
     case ACT_FORWARD: model_history(app, 1); break;
@@ -733,6 +735,7 @@ void app_action(App *app, Action action)
         break;
     }
     case ACT_UNDO: undo(app); break;
+    case ACT_CLOSE_WINDOW: app_quit(app, app->pick.mode == BROWSE ? 0 : 1); break;
     case ACT_COUNT: break;
     }
     app->dirty = TRUE;

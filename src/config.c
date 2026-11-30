@@ -16,14 +16,14 @@ const char *const action_names[] = {
     "back", "forward", "up", "home", "refresh", "terminal", "new-folder", "location",
     "search", "trash", "rename", "copy", "cut", "paste", "copy-path", "hidden",
     "details", "icons", "compact", "zoom-in", "zoom-out", "zoom-reset", "inspector",
-    "preview", "select-all", "new-window", "undo", "thumbnails",
+    "preview", "select-all", "new-window", "undo", "thumbnails", "close-window",
 };
 static const char *const action_defaults[] = {
     "Alt+Left", "Alt+Right", "Alt+Up", "Alt+Home", "F5", "Ctrl+Alt+t", "Ctrl+Shift+n",
     "Ctrl+l", "slash", "Delete;BackSpace", "Shift+Return", "Ctrl+c", "Ctrl+x", "Ctrl+v",
     "Ctrl+Shift+c", "Ctrl+h", "Ctrl+1", "Ctrl+2", "Ctrl+3",
     "Ctrl+plus;Ctrl+equal;Ctrl+KP_Add", "Ctrl+minus;Ctrl+KP_Subtract",
-    "Ctrl+0", "F4", "space", "Ctrl+a", "Ctrl+n", "Ctrl+z", "Ctrl+t",
+    "Ctrl+0", "F4", "space", "Ctrl+a", "Ctrl+n", "Ctrl+z", "Ctrl+t", "Ctrl+w",
 };
 
 char *app_path(const char *env, const char *base, const char *file)

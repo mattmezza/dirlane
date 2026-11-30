@@ -12,7 +12,7 @@ The installer verifies the release checksum and installs the executable to `~/.l
 curl -fsSL https://raw.githubusercontent.com/mattmezza/dirlane/main/install.sh | sh
 ```
 
-Pass `-s -- v0.2.2` after `sh` to install a specific release. Set `DIRLANE_INSTALL_DIR` to choose an alternate binary directory. Releases include statically linked x86-64 and AArch64 binaries.
+Pass `-s -- v0.2.3` after `sh` to install a specific release. Set `DIRLANE_INSTALL_DIR` to choose an alternate binary directory. Releases include statically linked x86-64 and AArch64 binaries.
 
 For a source build, install a C compiler, Make, pkg-config, and the development packages for X11, Cairo with Xlib, Pango, Fontconfig, GLib/GIO, libarchive, and libwebp. The Makefile uses the vendored CUI revision.
 
@@ -32,6 +32,7 @@ Details view has configurable, resizable columns. Icons view shows image thumbna
 
 | Shortcut | Action |
 | --- | --- |
+| **Ctrl+N**, **Ctrl+W** | Open a new window or close the current one. |
 | **Ctrl+L**, **/** | Edit the path, or fuzzy-search the current folder. Use **Ctrl+←/→** to move by word. |
 | **Alt+←/→**, **Alt+↑** | Go back, forward, or up to the parent. |
 | **Shift+←/→/↑/↓**, **Ctrl+click** | Extend the selection or toggle individual items. |
@@ -59,7 +60,7 @@ The NASA Image and Video Library provided the [Apollo 8](https://images.nasa.gov
 
 ## Pick files and integrate with the desktop
 
-The command-line picker writes NUL-delimited absolute paths. Exit status `1` means cancelled. Pass `--folder`, `--save NAME`, `--multiple`, `--glob PATTERN`, or `--mime TYPE` as needed.
+The command-line picker writes NUL-delimited absolute paths. Press **Ctrl+W** to cancel the picker with exit status `1`. Pass `--folder`, `--save NAME`, `--multiple`, `--glob PATTERN`, or `--mime TYPE` as needed.
 
 ```sh
 dirlane pick --from "$HOME/Downloads" --multiple --mime 'image/*' | xargs -0 -r printf '%s\n'
@@ -93,6 +94,6 @@ The INI supplies the starting layout for every folder. Dirlane remembers each fo
 
 Run `make check` with Xvfb, xdotool, xclip, D-Bus, and Python 3 installed. It exercises the X11 window, file operations, script picker, and FileChooser backend. The model and CUI renderer are separate from the X11 window and selection protocols so a Wayland host can reuse them.
 
-`make release name=v0.2.2` creates a draft for the pushed commit and dispatches the release workflow. GitHub Actions builds and tests each static executable before attaching it, its checksum, the installer bundle, and the relinking materials, then publishes the release.
+`make release name=v0.2.3` creates a draft for the pushed commit and dispatches the release workflow. GitHub Actions builds and tests each static executable before attaching it, its checksum, the installer bundle, and the relinking materials, then publishes the release.
 
 [MIT](LICENSE).

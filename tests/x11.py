@@ -352,8 +352,9 @@ def test_windows_and_trash(home):
     assert not saved_state().getboolean("layout", "auto-inspector")
     key(second, "ctrl+n")
     third = wait_for(lambda: next(iter(windows() - {first, second}), None), "New window shortcut")
-    b.terminate()
+    key(second, "ctrl+l", "ctrl+w")
     assert b.wait(timeout=5) == 0
+    assert windows() == {first, third}
     ctl("action", "hidden")
     ctl("select", "delete-me.txt", ".also-delete", "discard-folder")
     ctl("action", "trash")
@@ -387,7 +388,7 @@ def test_windows_and_trash(home):
         click(first, 714, 392)
         wait_for(lambda: not list(payload.iterdir()) and not list(info.iterdir()), "Empty all Trash, including filtered entries")
         assert (home / "report.txt").is_file(), "Purge followed a symlink"
-    ctl("quit")
+    key(first, "ctrl+w")
     assert a.wait(timeout=5) == 0
     wait_for(lambda: status()["location"] == str(sibling), "Surviving window took over the command socket")
     assert third in windows()
@@ -413,6 +414,10 @@ def test_picker(home):
     proc = start(BIN, "pick", "--title", "Approval folder", "--folder", "--from", home, stdout=sp.PIPE)
     win = window("Approval folder")
     key(win, "Escape")
+    assert proc.communicate(timeout=5)[0] == b"" and proc.returncode == 1
+    proc = start(BIN, "pick", "--title", "Cancel save", "--save", "export.txt", "--from", home, stdout=sp.PIPE)
+    win = window("Cancel save")
+    key(win, "ctrl+w")
     assert proc.communicate(timeout=5)[0] == b"" and proc.returncode == 1
 
 

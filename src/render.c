@@ -96,18 +96,25 @@ int renderer_hit_text(Renderer *r, const char *text, float size, int x)
     return p - text;
 }
 
-void renderer_icon(Renderer *r, cui_id id, int icon, cui_color color, float size)
+static cui_bitmap icon_bitmap(Renderer *r, int icon, float size)
 {
-    if (icon < 0 || icon >= ICON_TOTAL) return;
+    if (icon < 0 || icon >= ICON_TOTAL) return (cui_bitmap){0};
     cui_icon_state *state = &r->icons[icon];
     if (!state->internal) {
         cui_icon_state_init(state);
         cui_icon_set_limits(state, (cui_icon_limits){.max_versions = 128, .max_cache_bytes = 8 * 1024 * 1024});
         cui_icon_set_data(state, cui_string(icon_svg[icon]));
     }
-    if (cui_icon_prepare(state, size, size, cui_icon_identity()) != CUI_ICON_OK) return;
+    if (cui_icon_prepare(state, size, size, cui_icon_identity()) != CUI_ICON_OK) return (cui_bitmap){0};
+    return cui_icon_state_bitmap(state);
+}
+
+void renderer_icon(Renderer *r, cui_id id, int icon, cui_color color, float size)
+{
+    cui_bitmap bitmap = icon_bitmap(r, icon, size);
+    if (!bitmap.pixels) return;
     cui_paint_bitmap(r->cui, id, (cui_bitmap_paint){
-        .bitmap = cui_icon_state_bitmap(state), .opacity = 1,
+        .bitmap = bitmap, .opacity = 1,
         .custom_tint = TRUE, .tint = color,
     }, (cui_box){.width = size, .height = size});
 }
@@ -186,6 +193,63 @@ static void draw_image(Renderer *r, cairo_t *cr, const cui_draw_command *cmd)
         cairo_paint_with_alpha(cr, cmd->bitmap.opacity);
     }
     cairo_restore(cr);
+}
+
+static void card_text(Renderer *r, cairo_t *cr, const char *text, int x, int center,
+                      int size, cui_color color, gboolean bold)
+{
+    layout(r, cui_string(text), size, (cui_text_style){.weight = bold ? CUI_TEXT_WEIGHT_BOLD : 0});
+    int height;
+    pango_layout_get_pixel_size(r->layout, NULL, &height);
+    source(cr, color);
+    cairo_move_to(cr, x, center - height / 2);
+    pango_cairo_show_layout(cr, r->layout);
+}
+
+void renderer_drag_card(Renderer *r, cairo_surface_t *target, const char *name, int icon,
+                        cui_color tint, cui_bitmap thumbnail, guint count)
+{
+    cairo_t *cr = cairo_create(target);
+    source(cr, r->colors[BG]);
+    cairo_paint(cr);
+    for (int i = MIN(DRAG_STACK_DEPTH,count-1); i >= 0; --i) {
+        double pos = i * DRAG_STACK_OFFSET + .5;
+        rounded(cr, (cui_rect){pos,pos,DRAG_CARD_WIDTH-1,DRAG_CARD_HEIGHT-1}, 7);
+        source(cr, r->colors[SURFACE]);
+        cairo_fill_preserve(cr);
+        source(cr, r->colors[LINE]);
+        cairo_set_line_width(cr, 1);
+        cairo_stroke(cr);
+    }
+    if (thumbnail.pixels) {
+        double scale = 33.0 / MAX(thumbnail.width, thumbnail.height);
+        int w = MAX(1, round(thumbnail.width * scale)), h = MAX(1, round(thumbnail.height * scale));
+        draw_image(r, cr, &(cui_draw_command){.bounds = {9+(33-w)/2, (50-h)/2, w, h},
+            .bitmap = {.bitmap = thumbnail, .opacity = .72}});
+    } else {
+        cui_bitmap bitmap = icon_bitmap(r, icon, 28);
+        if (bitmap.pixels) {
+            source(cr, tint);
+            cairo_mask_surface(cr, pixels(r, bitmap, TRUE), 11, 11);
+        }
+    }
+    int label_width = 156;
+    if (count > 1) {
+        char number[16];
+        g_snprintf(number, sizeof number, "%u", count);
+        int badge = MAX(22, (int)ceil(renderer_measure(r, number, 12, FALSE)) + 12);
+        int x = 211 - badge;
+        rounded(cr, (cui_rect){x,14,badge,22}, 8);
+        source(cr, r->colors[ACCENT]);
+        cairo_fill(cr);
+        card_text(r, cr, number, x + (badge - renderer_measure(r,number,12,FALSE))/2, 25, 12,
+                  r->colors[ON_ACCENT], TRUE);
+        label_width = x - 56;
+    }
+    g_autofree char *short_name = renderer_ellipsize(r, name, 13, FALSE, label_width);
+    card_text(r, cr, short_name, 50, 25, 13, r->colors[MUTED], FALSE);
+    cairo_destroy(cr);
+    cairo_surface_flush(target);
 }
 
 void renderer_draw(Renderer *r, cairo_surface_t *target, cui_draw_list list)

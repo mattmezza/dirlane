@@ -9,21 +9,23 @@
 #define APP_ID "io.github.mattmezza.dirlane"
 #define TRASH "trash:///"
 #define ARRAY_SIZE(a) (sizeof(a) / sizeof((a)[0]))
+#define SEQUENCE_MIN_WIDTH 96
+#define SEQUENCE_MAX_WIDTH 2000
 
-typedef enum { DETAILS, ICONS, COMPACT, VIEW_COUNT } View;
+typedef enum { DETAILS, ICONS, COMPACT, SEQUENCE, TREE, VIEW_COUNT } View;
 typedef enum { NAME, SIZE, TYPE, MODIFIED, CREATED, PERMISSIONS, OWNER, COLUMN_COUNT } Column;
 typedef enum { BROWSE, OPEN_FILE, OPEN_FOLDER, SAVE_FILE, EXTRACT_FOLDER } Mode;
 typedef enum { NORMAL, LOCATION, SEARCH, RENAME, NEW_FOLDER, FAVORITE_NAME, SAVE_NAME, BULK_EDIT } Field;
 typedef enum { COPY, MOVE, REMOVE, RESTORE, EXTRACT, BULK_RENAME, PURGE } Operation;
 typedef enum {
-    SAVE_VIEW, SAVE_SORT, SAVE_HIDDEN, SAVE_THUMBS, SAVE_ZOOM, SAVE_WIDTH,
+    SAVE_VIEW, SAVE_SORT, SAVE_HIDDEN, SAVE_PARENT, SAVE_THUMBS, SAVE_ZOOM, SAVE_WIDTH,
     SAVE_SIDEBAR, SAVE_SIDEBAR_WIDTH, SAVE_INSPECTOR_WIDTH, SAVE_INSPECTOR, SAVE_AUTO_INSPECTOR
 } StateChange;
 typedef enum { SKIP, KEEP_BOTH, REPLACE } Conflict;
 typedef enum {
     ACT_BACK, ACT_FORWARD, ACT_UP, ACT_HOME, ACT_REFRESH, ACT_TERMINAL,
     ACT_NEW, ACT_LOCATION, ACT_SEARCH, ACT_TRASH, ACT_RENAME, ACT_COPY, ACT_CUT,
-    ACT_PASTE, ACT_COPY_PATH, ACT_HIDDEN, ACT_DETAILS, ACT_ICONS, ACT_COMPACT,
+    ACT_PASTE, ACT_COPY_PATH, ACT_HIDDEN, ACT_PARENT, ACT_DETAILS, ACT_ICONS, ACT_COMPACT, ACT_SEQUENCE, ACT_TREE,
     ACT_ZOOM_IN, ACT_ZOOM_OUT, ACT_ZOOM_RESET, ACT_INFO, ACT_PREVIEW, ACT_SELECT_ALL,
     ACT_NEW_WINDOW, ACT_UNDO, ACT_THUMBS, ACT_CLOSE_WINDOW, ACT_COUNT
 } Action;
@@ -34,12 +36,12 @@ typedef struct {
     char *colors[COLOR_COUNT], *keys[ACT_COUNT];
     GKeyFile *ini;
     int width, height, radius, sidebar_width, inspector_width, font_size, mono_size;
-    int zoom, thumbnail_limit, double_click;
+    int zoom, thumbnail_limit, double_click, drag_hover_ms;
     View view;
     Column columns[COLUMN_COUNT], sort;
     int column_count, widths[COLUMN_COUNT];
     Conflict conflict;
-    gboolean descending, dirs_first, hidden, thumbnails, inspector, auto_inspector, animate, ask_conflicts;
+    gboolean descending, dirs_first, hidden, show_parent, thumbnails, inspector, auto_inspector, animate, ask_conflicts;
     gboolean remember_layout, remember_favorites, show_mounts, show_sidebar;
     gboolean home_button, refresh_button, up_button, history_buttons, terminal_button, new_button;
 } Settings;
@@ -52,9 +54,15 @@ typedef struct {
     guint32 device;
     gint64 modified, created;
     mode_t mode;
-    gboolean directory, symlink, hidden;
-    int score;
+    gboolean directory, symlink, hidden, parent;
+    int score, depth;
 } Entry;
+
+typedef struct {
+    const char *path;
+    int start, count;
+    gboolean loading, failed;
+} ListingColumn;
 
 typedef struct {
     char *path, *label, *device;
@@ -115,20 +123,23 @@ typedef struct {
     char *location, *pending_location, *selection_after, *cursor, *anchor;
     char *notice, *query, *field_path, *confirm_path, *config_path;
     GPtrArray *entries, *visible, *favorites, *places, *history, *undo;
-    GHashTable *selected, *expanded;
+    GHashTable *selected, *expanded, *listing_folders;
+    GPtrArray *sequence;
+    GArray *listing_columns;
+    Entry *parent_entry;
     GPtrArray *monitors;
     GVolumeMonitor *volumes;
     GObject *mount_monitor;
     GFileMonitor *state_monitor;
     GCancellable *scan_cancel, *child_cancel;
-    unsigned load_serial, scans, children, refresh_source;
+    unsigned load_serial, listing_serial, scans, children, refresh_source;
     guint64 free_bytes, visible_bytes;
     gint64 notice_until;
     gboolean free_known;
     int history_at, result, data_scroll, side_scroll, inspector_tab;
     View view;
     Column sort;
-    gboolean descending, hidden, thumbs, inspector, auto_inspector, sidebar, dirty, busy;
+    gboolean descending, hidden, show_parent, thumbs, inspector, auto_inspector, sidebar, dirty, busy;
     int zoom, column_widths[COLUMN_COUNT], sidebar_width, inspector_width, inspector_override;
     Field field;
     char edit[8192];
@@ -164,6 +175,8 @@ void settings_clear(Settings *);
 void state_read(App *);
 void state_folder(App *);
 void state_write(App *, StateChange, Column);
+int state_sequence_width(App *, const char *path);
+void state_save_sequence_width(App *, const char *path, int width);
 void state_favorite(App *, const char *path, const char *label);
 gboolean state_remove_favorite(App *, const char *path);
 void state_reorder_favorite(App *, const char *path, const char *target, gboolean after);
@@ -177,6 +190,10 @@ void model_filter(App *);
 void model_places(App *);
 GPtrArray *model_trashed(GCancellable *);
 void model_expand(App *, const char *);
+void model_listing_reset(App *);
+void model_tree_expand(App *, const char *, gboolean);
+gboolean model_tree_expanded(App *, const char *);
+void model_sequence_open(App *, const Entry *);
 void model_select(App *, int, gboolean, gboolean);
 void model_select_path(App *, const char *, gboolean);
 void model_select_all(App *);
@@ -239,7 +256,7 @@ void host_paste(Host *);
 void host_text_paste(Host *);
 void host_raise(Host *);
 char *host_parent_id(Host *);
-void host_drag(Host *, const GPtrArray *);
+void host_drag(Host *, const GPtrArray *, const Entry *, int, int);
 void host_drag_cancel(Host *);
 
 int portal_serve(gboolean);

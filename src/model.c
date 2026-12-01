@@ -21,6 +21,21 @@ typedef struct {
     int history;
 } Scan;
 
+typedef struct {
+    App *app;
+    char *path;
+    GPtrArray *entries;
+    GFileMonitor *monitor;
+    GCancellable *cancel;
+    unsigned serial, refresh_source;
+    gboolean failed;
+} ListingFolder;
+
+typedef struct {
+    char *path;
+    unsigned serial;
+} ListingScan;
+
 static void entry_free(gpointer data)
 {
     Entry *e = data;
@@ -285,6 +300,7 @@ static void scan_done(GObject *source, GAsyncResult *result, gpointer data)
     }
     gboolean changed_location = !a->location || strcmp(a->location, scan->path);
     if (changed_location) {
+        model_listing_reset(a);
         model_clear_selection(a);
         g_clear_pointer(&a->query, g_free);
         if (a->location) model_notice(a, NULL);
@@ -429,22 +445,218 @@ static int compare(gconstpointer left, gconstpointer right, gpointer data)
     return app->descending ? -cmp : cmp;
 }
 
+static void listing_folder_free(gpointer data)
+{
+    ListingFolder *folder = data;
+    if (folder->refresh_source) g_source_remove(folder->refresh_source);
+    if (folder->cancel) g_cancellable_cancel(folder->cancel);
+    g_clear_object(&folder->cancel);
+    g_clear_object(&folder->monitor);
+    g_clear_pointer(&folder->entries, g_ptr_array_unref);
+    g_free(folder->path);
+    g_free(folder);
+}
+
+static void listing_scan_free(gpointer data)
+{
+    ListingScan *scan = data;
+    g_free(scan->path);
+    g_free(scan);
+}
+
+static void listing_worker(GTask *task, gpointer source, gpointer data, GCancellable *cancel)
+{
+    (void)source;
+    ListingScan *scan = data;
+    GError *error = NULL;
+    GPtrArray *entries = enumerate(scan->path, cancel, &error);
+    if (entries) g_task_return_pointer(task, entries, (GDestroyNotify)g_ptr_array_unref);
+    else g_task_return_error(task, error);
+}
+
+static void listing_done(GObject *source, GAsyncResult *result, gpointer data)
+{
+    (void)source;
+    App *a = data;
+    GTask *task = G_TASK(result);
+    ListingScan *scan = g_task_get_task_data(task);
+    --a->scans;
+    ListingFolder *folder = g_hash_table_lookup(a->listing_folders, scan->path);
+    if (a->quitting || !folder || folder->serial != scan->serial) return;
+    g_clear_object(&folder->cancel);
+    g_clear_pointer(&folder->entries, g_ptr_array_unref);
+    GError *error = NULL;
+    folder->entries = g_task_propagate_pointer(task, &error);
+    folder->failed = error != NULL;
+    if (error && a->view == TREE) model_notice(a, "%s", error->message);
+    g_clear_error(&error);
+    model_filter(a);
+}
+
+static gboolean listing_scan(gpointer data)
+{
+    ListingFolder *folder = data;
+    App *a = folder->app;
+    folder->refresh_source = 0;
+    if (a->quitting) return G_SOURCE_REMOVE;
+    if (folder->cancel) g_cancellable_cancel(folder->cancel);
+    g_clear_object(&folder->cancel);
+    folder->cancel = g_cancellable_new();
+    ListingScan *scan = g_new(ListingScan, 1);
+    scan->path = g_strdup(folder->path);
+    scan->serial = folder->serial = ++a->listing_serial;
+    GTask *task = g_task_new(NULL, folder->cancel, listing_done, a);
+    g_task_set_task_data(task, scan, listing_scan_free);
+    ++a->scans;
+    g_task_run_in_thread(task, listing_worker);
+    g_object_unref(task);
+    return G_SOURCE_REMOVE;
+}
+
+static void listing_changed(GFileMonitor *monitor, GFile *file, GFile *other,
+                            GFileMonitorEvent event, gpointer data)
+{
+    (void)monitor; (void)file; (void)other; (void)event;
+    ListingFolder *folder = data;
+    if (folder->refresh_source) g_source_remove(folder->refresh_source);
+    folder->refresh_source = g_timeout_add(100, listing_scan, folder);
+}
+
+static void listing_open(App *a, const char *path)
+{
+    if (g_hash_table_contains(a->listing_folders, path)) return;
+    ListingFolder *folder = g_new0(ListingFolder, 1);
+    folder->app = a;
+    folder->path = g_strdup(path);
+    GFile *file = g_file_new_for_path(path);
+    folder->monitor = g_file_monitor_directory(file, G_FILE_MONITOR_WATCH_MOVES, NULL, NULL);
+    g_object_unref(file);
+    if (folder->monitor)
+        g_signal_connect(folder->monitor, "changed", G_CALLBACK(listing_changed), folder);
+    g_hash_table_insert(a->listing_folders, folder->path, folder);
+    listing_scan(folder);
+}
+
+void model_listing_reset(App *a)
+{
+    g_ptr_array_set_size(a->sequence, 0);
+    g_hash_table_remove_all(a->listing_folders);
+}
+
+gboolean model_tree_expanded(App *a, const char *path)
+{
+    return g_hash_table_contains(a->listing_folders, path);
+}
+
+void model_tree_expand(App *a, const char *path, gboolean open)
+{
+    if (open) listing_open(a, path);
+    else {
+        GHashTableIter it;
+        const char *key;
+        gsize len = strlen(path);
+        g_hash_table_iter_init(&it, a->listing_folders);
+        while (g_hash_table_iter_next(&it, (gpointer *)&key, NULL))
+            if (g_str_has_prefix(key, path) && (key[len] == '\0' || key[len] == '/'))
+                g_hash_table_iter_remove(&it);
+    }
+    model_filter(a);
+}
+
+static void sequence_close(App *a, int depth)
+{
+    for (guint i = depth; i < a->sequence->len; ++i)
+        g_hash_table_remove(a->listing_folders, a->sequence->pdata[i]);
+    g_ptr_array_set_size(a->sequence, depth);
+}
+
+void model_sequence_open(App *a, const Entry *entry)
+{
+    if (!entry || entry->parent) return;
+    int depth = entry->depth;
+    if (depth < (int)a->sequence->len &&
+        entry->directory && !strcmp(entry->path, a->sequence->pdata[depth])) return;
+    sequence_close(a, depth);
+    if (entry->directory) {
+        g_ptr_array_add(a->sequence, g_strdup(entry->path));
+        listing_open(a, entry->path);
+    }
+    model_filter(a);
+}
+
+static void append_listing(App *a, GPtrArray *entries, GHashTable *visible,
+                           const char *needle, int depth)
+{
+    if (!entries) return;
+    GPtrArray *sorted = g_ptr_array_new();
+    const char *branch = a->view == SEQUENCE && depth < (int)a->sequence->len ?
+                         a->sequence->pdata[depth] : NULL;
+    for (guint i = 0; i < entries->len; ++i) {
+        Entry *e = entries->pdata[i];
+        if ((!a->hidden && e->hidden) || !pick_match(&a->pick, e)) continue;
+        e->score = fuzzy(e->folded, needle);
+        /* Keep the open path visible so matching files can appear beneath it. */
+        if (e->score < 0 && e->directory &&
+            (!g_strcmp0(e->path, branch) ||
+             (a->view == TREE && model_tree_expanded(a, e->path)))) e->score = 0;
+        if (e->score >= 0) g_ptr_array_add(sorted, e);
+    }
+    g_ptr_array_sort_with_data(sorted, compare, a);
+    for (guint i = 0; i < sorted->len; ++i) {
+        Entry *e = sorted->pdata[i];
+        e->depth = depth;
+        g_ptr_array_add(a->visible, e);
+        g_hash_table_insert(visible, e->path, e);
+        if (!e->directory && !depth)
+            a->visible_bytes += MIN(G_MAXUINT64 - a->visible_bytes, e->size);
+        if (a->view == TREE && e->directory) {
+            ListingFolder *folder = g_hash_table_lookup(a->listing_folders, e->path);
+            if (folder) append_listing(a, folder->entries, visible, needle, depth + 1);
+        }
+    }
+    g_ptr_array_unref(sorted);
+}
+
+static void append_sequence(App *a, GHashTable *visible, const char *needle)
+{
+    for (guint i = 0; i < a->sequence->len; ++i) {
+        const char *path = a->sequence->pdata[i];
+        Entry *entry = g_hash_table_lookup(visible, path);
+        if (!entry || !entry->directory) break;
+        ListingFolder *folder = g_hash_table_lookup(a->listing_folders, path);
+        ListingColumn column = {.path = path, .start = a->visible->len,
+            .loading = folder->cancel && !folder->entries, .failed = folder->failed};
+        append_listing(a, folder->entries, visible, needle, i + 1);
+        column.count = a->visible->len - column.start;
+        g_array_append_val(a->listing_columns, column);
+    }
+}
+
 void model_filter(App *a)
 {
     g_ptr_array_set_size(a->visible, 0);
+    g_array_set_size(a->listing_columns, 0);
     a->visible_bytes = 0;
     char *needle = a->query ? g_utf8_casefold(a->query, -1) : NULL;
     GHashTable *visible = g_hash_table_new(g_str_hash, g_str_equal);
-    for (guint i = 0; i < a->entries->len; ++i) {
-        Entry *e = g_ptr_array_index(a->entries, i);
-        if ((!a->hidden && e->hidden) || !pick_match(&a->pick, e)) continue;
-        e->score = fuzzy(e->folded, needle);
-        if (e->score >= 0) {
-            g_ptr_array_add(a->visible, e);
-            if (!e->directory)
-                a->visible_bytes = G_MAXUINT64 - a->visible_bytes < e->size ? G_MAXUINT64 : a->visible_bytes + e->size;
-            g_hash_table_add(visible, e->path);
-        }
+    if (a->parent_entry) entry_free(a->parent_entry);
+    a->parent_entry = NULL;
+    if (a->show_parent && a->location && g_path_is_absolute(a->location) &&
+        strcmp(a->location, "/") && (!needle || !*needle)) {
+        Entry *parent = a->parent_entry = g_new0(Entry, 1);
+        parent->path = g_path_get_dirname(a->location);
+        parent->name = g_strdup("..");
+        parent->label = g_strdup("..");
+        parent->content_type = g_strdup("inode/directory");
+        parent->directory = parent->parent = TRUE;
+        g_ptr_array_add(a->visible, parent);
+        g_hash_table_insert(visible, parent->path, parent);
+    }
+    append_listing(a, a->entries, visible, needle, 0);
+    if (a->view == SEQUENCE) {
+        ListingColumn root = {.path = a->location, .count = a->visible->len, .loading = a->busy};
+        g_array_append_val(a->listing_columns, root);
+        append_sequence(a, visible, needle);
     }
     GHashTableIter it;
     gpointer path;
@@ -456,7 +668,6 @@ void model_filter(App *a)
     if (a->cursor && !g_hash_table_contains(visible, a->cursor)) g_clear_pointer(&a->cursor, g_free);
     if (a->anchor && !g_hash_table_contains(visible, a->anchor)) g_clear_pointer(&a->anchor, g_free);
     g_hash_table_unref(visible);
-    g_ptr_array_sort_with_data(a->visible, compare, a);
     g_free(needle);
     a->dirty = TRUE;
 }
@@ -513,15 +724,17 @@ void model_select(App *a, int index, gboolean toggle, gboolean extend)
 {
     if (index < 0 || index >= (int)a->visible->len) return;
     Entry *e = g_ptr_array_index(a->visible, index);
+    if (e->parent) toggle = extend = FALSE;
+    else if (a->parent_entry) g_hash_table_remove(a->selected, a->parent_entry->path);
     if (a->pick.mode != BROWSE && !a->pick.multiple) toggle = extend = FALSE;
     if (toggle || extend || g_hash_table_size(a->selected) != 1 ||
         !g_hash_table_contains(a->selected, e->path)) a->inspector_override = -1;
     if (!toggle) g_hash_table_remove_all(a->selected);
     int anchor = extend ? model_index(a, a->anchor) : -1;
-    if (anchor >= 0) {
+    if (anchor >= 0 && (a->view != SEQUENCE || ((Entry *)a->visible->pdata[anchor])->depth == e->depth)) {
         for (int n = MIN(anchor, index); n <= MAX(anchor, index); ++n) {
             Entry *row = g_ptr_array_index(a->visible, n);
-            g_hash_table_add(a->selected, g_strdup(row->path));
+            if (!row->parent) g_hash_table_add(a->selected, g_strdup(row->path));
         }
     } else {
         g_free(a->anchor);
@@ -560,9 +773,10 @@ void model_select_path(App *a, const char *path, gboolean toggle)
 void model_select_all(App *a)
 {
     if (a->pick.mode != BROWSE && !a->pick.multiple) return;
+    if (a->parent_entry) g_hash_table_remove(a->selected, a->parent_entry->path);
     for (guint i = 0; i < a->visible->len; ++i) {
         Entry *e = g_ptr_array_index(a->visible, i);
-        g_hash_table_add(a->selected, g_strdup(e->path));
+        if (!e->parent) g_hash_table_add(a->selected, g_strdup(e->path));
     }
     a->inspector_override = -1;
     if (!a->cursor && a->visible->len) a->cursor = g_strdup(((Entry *)a->visible->pdata[0])->path);
@@ -583,7 +797,7 @@ GPtrArray *model_selection(App *a)
     GPtrArray *out = g_ptr_array_new_with_free_func(g_free);
     for (guint i = 0; i < a->visible->len; ++i) {
         Entry *e = g_ptr_array_index(a->visible, i);
-        if (g_hash_table_contains(a->selected, e->path)) g_ptr_array_add(out, g_strdup(e->path));
+        if (!e->parent && g_hash_table_contains(a->selected, e->path)) g_ptr_array_add(out, g_strdup(e->path));
     }
     return out;
 }
@@ -791,6 +1005,9 @@ void model_init(App *a)
     a->monitors = g_ptr_array_new_with_free_func(g_object_unref);
     a->selected = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
     a->expanded = g_hash_table_new_full(g_str_hash, g_str_equal, g_free, NULL);
+    a->listing_folders = g_hash_table_new_full(g_str_hash, g_str_equal, NULL, listing_folder_free);
+    a->sequence = g_ptr_array_new_with_free_func(g_free);
+    a->listing_columns = g_array_new(FALSE, FALSE, sizeof(ListingColumn));
     a->outputs = g_ptr_array_new_with_free_func(g_free);
     a->child_cancel = g_cancellable_new();
     a->history_at = -1;
@@ -818,10 +1035,15 @@ void model_clear(App *a)
     if (a->mount_monitor) g_signal_handlers_disconnect_by_data(a->mount_monitor, a);
     g_clear_object(&a->mount_monitor);
     g_ptr_array_unref(a->monitors);
+    model_listing_reset(a);
     g_cancellable_cancel(a->child_cancel);
     while (a->scans || a->children) g_main_context_iteration(NULL, TRUE);
     g_clear_object(&a->child_cancel);
     g_ptr_array_unref(a->entries); g_ptr_array_unref(a->visible);
+    g_hash_table_unref(a->listing_folders);
+    g_ptr_array_unref(a->sequence);
+    g_array_unref(a->listing_columns);
+    if (a->parent_entry) entry_free(a->parent_entry);
     g_ptr_array_unref(a->favorites); g_ptr_array_unref(a->places); g_ptr_array_unref(a->history);
     g_ptr_array_unref(a->undo);
     g_hash_table_unref(a->selected); g_hash_table_unref(a->expanded);

@@ -8,6 +8,7 @@
 #include <X11/Xresource.h>
 #include <X11/Xutil.h>
 #include <X11/cursorfont.h>
+#include <X11/extensions/shape.h>
 #include <X11/keysym.h>
 #include <cairo-xlib.h>
 #include <fontconfig/fontconfig.h>
@@ -27,7 +28,7 @@ enum {
     WM_PROTOCOLS, WM_DELETE, NET_NAME, NET_TYPE, NET_DIALOG, NET_STATE, NET_MODAL, NET_ACTIVE,
     CLIPBOARD, UTF8, TARGETS, TEXT_PLAIN, URI, GNOME, INCR, CLIP_DATA, XDND_DATA,
     AWARE, ENTER, POSITION, STATUS, LEAVE, DROP, FINISHED, XDND_SELECTION, XDND_TYPE_LIST,
-    COPY_ACTION, MOVE_ACTION, ATOM_COUNT
+    COPY_ACTION, MOVE_ACTION, XDND_PROXY, DIRLANE_WINDOW, ATOM_COUNT
 };
 static const char *const atom_names[] = {
     "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_NAME", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DIALOG",
@@ -35,7 +36,7 @@ static const char *const atom_names[] = {
     "TARGETS", "text/plain;charset=utf-8", "text/uri-list", "x-special/gnome-copied-files",
     "INCR", "_DIRLANE_CLIPBOARD", "_DIRLANE_DROP", "XdndAware", "XdndEnter", "XdndPosition",
     "XdndStatus", "XdndLeave", "XdndDrop", "XdndFinished", "XdndSelection", "XdndTypeList",
-    "XdndActionCopy", "XdndActionMove",
+    "XdndActionCopy", "XdndActionMove", "XdndProxy", "_DIRLANE_WINDOW",
 };
 
 typedef struct {
@@ -59,27 +60,39 @@ typedef struct {
     gint64 expires;
 } Incoming;
 
+typedef struct {
+    int x, y;
+    Atom action;
+} DragPosition;
+
 struct Host {
     App *app;
     Display *dpy;
-    Window root, window, parent, drag_target, drop_source;
-    int screen, width, height, cursor, drag_version;
+    Window root, window, parent, drag_target, drag_peer, drag_preview, drop_source;
+    int screen, width, height, cursor;
     Atom a[ATOM_COUNT];
     Cursor cursors[3];
+    Cursor grabbing;
     XIM im;
     XIC ic;
     cairo_surface_t *window_surface, *back;
     GArray *bindings;
     GPtrArray *outgoing;
     GBytes *clipboard_text, *clipboard_uri, *clipboard_gnome, *drag_data;
+    GPtrArray *drag_paths;
+    char *drop_to;
+    DragPosition drag_position, drag_sent;
     Incoming receive;
     Ipc ipc;
     guint events, ipc_source, ticker, sigterm, sigint;
-    Time time;
-    gint64 drag_expires, frame_at, next_ipc_attempt;
+    Time time, drag_release_time;
+    gint64 drag_expires, drag_retry_at, drop_expires, frame_at, next_ipc_attempt;
     int drop_x, drop_y;
-    gboolean drop_ok, drop_move, drag_ok, drag_move, drag_dropped, inside, mapped, text_paste, ipc_enabled;
+    gboolean drop_ok, drop_move, drag_ok, drag_pending, drag_dropped, inside, mapped, text_paste, ipc_enabled;
+    gboolean drag_retried;
 };
+
+static void redraw(Host *);
 
 static int tolerate_window_errors(Display *d, XErrorEvent *event)
 {
@@ -191,13 +204,19 @@ static void bindings(Host *h)
     }
 }
 
-static void send_client(Host *h, Window dest, Atom type, long one, long two, long three, long four)
+static void send_client_to(Host *h, Window peer, Window dest, Atom type,
+                           long one, long two, long three, long four)
 {
     if (!dest) return;
     XEvent event={.xclient={.type=ClientMessage,.window=dest,.message_type=type,.format=32,
                   .data.l={h->window,one,two,three,four}}};
-    XSendEvent(h->dpy,dest,False,NoEventMask,&event);
+    XSendEvent(h->dpy,peer,False,NoEventMask,&event);
     XFlush(h->dpy);
+}
+
+static void send_client(Host *h, Window dest, Atom type, long one, long two, long three, long four)
+{
+    send_client_to(h,dest,dest,type,one,two,three,four);
 }
 
 static GBytes *uri_data(const GPtrArray *paths, const char *prefix, const char *separator)
@@ -328,7 +347,8 @@ static GPtrArray *parse_uris(const char *text, Atom type, Host *h, gboolean *mov
         if (g_str_has_prefix(*p,"file:")) {
             char *name=NULL;
             path=g_filename_from_uri(*p,&name,NULL);
-            if (name&&g_ascii_strcasecmp(name,"localhost")) g_clear_pointer(&path,g_free);
+            if (name&&g_ascii_strcasecmp(name,"localhost")&&g_ascii_strcasecmp(name,g_get_host_name()))
+                g_clear_pointer(&path,g_free);
             g_free(name);
         } else if (type==h->a[UTF8] && g_path_is_absolute(*p)) path=g_strdup(*p);
         if (path) g_ptr_array_add(paths,path);
@@ -341,6 +361,9 @@ static void complete_drop(Host *h, gboolean ok)
 {
     send_client(h,h->drop_source,h->a[FINISHED],ok?1:0,ok?h->a[h->drop_move?MOVE_ACTION:COPY_ACTION]:None,0,0);
     h->drop_source=None;
+    h->drop_expires=0;
+    g_clear_pointer(&h->drop_to,g_free);
+    ui_drop_leave(h->app->ui);
 }
 
 static void received(Host *h, Atom type, const unsigned char *data, gsize size, gboolean text, gboolean drop)
@@ -357,7 +380,7 @@ static void received(Host *h, Atom type, const unsigned char *data, gsize size, 
         } else {
             gboolean move=FALSE;
             GPtrArray *paths=parse_uris(str,type,h,&move);
-            if (drop) ok=ui_drop(h->app->ui,paths,h->drop_x,h->drop_y,h->drop_move);
+            if (drop) ok=ui_drop(h->app->ui,paths,h->drop_to,h->drop_move);
             else if (paths->len) app_paste_paths(h->app,paths,move,NULL);
             else {
                 g_ptr_array_unref(paths);
@@ -436,94 +459,210 @@ static void property_event(Host *h, XPropertyEvent *ev)
     }
 }
 
-static int aware(Host *h, Window window)
+static unsigned long window_property(Host *h, Window window, Atom property, Atom expected)
 {
     Atom type;
     int format;
     unsigned long size,tail;
     unsigned char *bytes=NULL;
-    int version=0;
-    if (XGetWindowProperty(h->dpy,window,h->a[AWARE],0,1,False,AnyPropertyType,&type,&format,
-                           &size,&tail,&bytes)==Success&&format==32&&size&&bytes)
-        version=MIN(5,*(unsigned long *)bytes);
+    unsigned long value=0;
+    if (XGetWindowProperty(h->dpy,window,property,0,1,False,expected,&type,&format,
+                           &size,&tail,&bytes)==Success && type==expected && format==32 && size && bytes)
+        value=*(unsigned long *)bytes;
     if (bytes) XFree(bytes);
-    return version;
+    return value;
 }
 
-static Window drag_window(Host *h, int xr, int yr, int *result)
+static Window drag_window(Host *h, int xr, int yr, Window *peer, int *result)
 {
     Window w=h->root, child=None, target=None;
     int x,y;
-    for (unsigned i=0;i<16;++i) {
-        if (!XTranslateCoordinates(h->dpy,h->root,w,xr,yr,&x,&y,&child)||!child||child==w) break;
+    for (unsigned i=0;i<32;++i) {
+        Window proxy=window_property(h,w,h->a[XDND_PROXY],XA_WINDOW);
+        if (!proxy || window_property(h,proxy,h->a[XDND_PROXY],XA_WINDOW)!=proxy) proxy=w;
+        int version=MIN(5,window_property(h,proxy,h->a[AWARE],XA_ATOM));
+        if (version>=3) {target=w;*peer=proxy;*result=version;}
+        if (!XTranslateCoordinates(h->dpy,h->root,w,xr,yr,&x,&y,&child) || !child || child==w) break;
         w=child;
-        int version=aware(h,w);
-        if (version) { target=w; *result=version; }
     }
     return target;
 }
 
-static void drag_motion(Host *h, int xr, int yr, unsigned state)
+static void drag_send(Host *h, Atom type, long one, long two, long three, long four)
 {
-    int version=0;
-    Window target=drag_window(h,xr,yr,&version);
-    if (h->drag_target!=target) {
-        if (h->drag_target!=h->window) send_client(h,h->drag_target,h->a[LEAVE],0,0,0,0);
-        h->drag_target=target;
-        h->drag_ok=FALSE;
-        h->drag_version=version;
-        if (target!=h->window) send_client(h,target,h->a[ENTER],(long)version<<24,h->a[URI],0,0);
-    }
-    h->drag_move=!!(state&ShiftMask);
-    if (target!=h->window)
-        send_client(h,target,h->a[POSITION],0,((long)(xr&65535)<<16)|(yr&65535),h->time,
-                    h->a[h->drag_move?MOVE_ACTION:COPY_ACTION]);
+    if (h->drag_target!=h->window)
+        send_client_to(h,h->drag_peer,h->drag_target,type,one,two,three,four);
 }
 
-void host_drag(Host *h, const GPtrArray *paths)
+static void drag_position(Host *h, gboolean repeat)
 {
-    if (!h || !paths->len || h->drag_data) return;
+    /* Status has no position ID. Keep one position in flight and send the latest after its reply. */
+    if (!h->drag_target || h->drag_target==h->window || h->drag_pending) return;
+    DragPosition p=h->drag_position, sent=h->drag_sent;
+    if (!repeat && p.x==sent.x && p.y==sent.y && p.action==sent.action) return;
+    h->drag_sent=p;
+    h->drag_retry_at=0;
+    h->drag_retried=repeat;
+    h->drag_pending=TRUE;
+    h->drag_ok=FALSE;
+    drag_send(h,h->a[POSITION],0,((unsigned long)(p.x&65535)<<16)|(p.y&65535),h->time,p.action);
+}
+
+static int preview_offset(int at, int size, int extent, int gap)
+{
+    return at+gap+size<=extent || at<gap+size ? at+gap : at-gap-size;
+}
+
+static void preview_position(Host *h, int xr, int yr, int *x, int *y)
+{
+    int extra=MIN(DRAG_STACK_DEPTH,h->drag_paths->len-1)*DRAG_STACK_OFFSET;
+    *x=preview_offset(xr,DRAG_CARD_WIDTH+extra,DisplayWidth(h->dpy,h->screen),16);
+    *y=preview_offset(yr,DRAG_CARD_HEIGHT+extra,DisplayHeight(h->dpy,h->screen),18);
+}
+
+static void drag_motion(Host *h, int xr, int yr, unsigned state)
+{
+    if (h->drag_preview) {
+        int x,y;
+        preview_position(h,xr,yr,&x,&y);
+        XMoveWindow(h->dpy,h->drag_preview,x,y);
+    }
+    Window peer=None;
+    int version=0;
+    Window target=drag_window(h,xr,yr,&peer,&version);
+    gboolean same=target==h->drag_target && peer==h->drag_peer;
+    if (!same) {
+        if (h->drag_target==h->window) ui_drop_leave(h->app->ui);
+        else drag_send(h,h->a[LEAVE],0,0,0,0);
+        h->drag_target=target;
+        h->drag_peer=peer;
+        h->drag_sent=(DragPosition){0};
+        h->drag_retry_at=0;
+        h->drag_pending=h->drag_ok=FALSE;
+        drag_send(h,h->a[ENTER],(long)version<<24,h->a[URI],0,0);
+    }
+    gboolean dirlane=target==h->window || (target && window_property(h,target,h->a[DIRLANE_WINDOW],XA_CARDINAL));
+    gboolean move=!(state&ControlMask) && (dirlane || (state&ShiftMask));
+    h->drag_position=(DragPosition){xr,yr,h->a[move?MOVE_ACTION:COPY_ACTION]};
+    if (target==h->window) {
+        int x,y;
+        Window child;
+        if (XTranslateCoordinates(h->dpy,h->root,h->window,xr,yr,&x,&y,&child))
+            ui_drop_motion(h->app->ui,x,y,h->drag_paths);
+    } else drag_position(h,FALSE);
+}
+
+static void preview_create(Host *h, const Entry *entry, guint count, int x, int y)
+{
+    int layers=MIN(DRAG_STACK_DEPTH,count-1);
+    int w=DRAG_CARD_WIDTH+layers*DRAG_STACK_OFFSET,hgt=DRAG_CARD_HEIGHT+layers*DRAG_STACK_OFFSET;
+    Visual *visual=DefaultVisual(h->dpy,h->screen);
+    int depth=DefaultDepth(h->dpy,h->screen);
+    Pixmap pixmap=XCreatePixmap(h->dpy,h->root,w,hgt,depth);
+    cairo_surface_t *surface=cairo_xlib_surface_create(h->dpy,pixmap,visual,w,hgt);
+    ui_drag_preview(h->app->ui,surface,entry,count);
+    cairo_surface_destroy(surface);
+    XSetWindowAttributes attrs={.override_redirect=True,.background_pixmap=pixmap,.save_under=True};
+    int px,py;
+    preview_position(h,x,y,&px,&py);
+    h->drag_preview=XCreateWindow(h->dpy,h->root,px,py,w,hgt,0,depth,InputOutput,
+                                  visual,CWOverrideRedirect|CWBackPixmap|CWSaveUnder,&attrs);
+    XFreePixmap(h->dpy,pixmap);
+    XStoreName(h->dpy,h->drag_preview,"Dirlane drag preview");
+    int major,minor;
+    if (XShapeQueryVersion(h->dpy,&major,&minor)) {
+        XRectangle cards[(DRAG_STACK_DEPTH+1)*3];
+        int n=0;
+        for (int i=0;i<=layers;++i) {
+            int pos=i*DRAG_STACK_OFFSET;
+            cards[n++]=(XRectangle){pos+5,pos,DRAG_CARD_WIDTH-10,DRAG_CARD_HEIGHT};
+            cards[n++]=(XRectangle){pos+2,pos+2,DRAG_CARD_WIDTH-4,DRAG_CARD_HEIGHT-4};
+            cards[n++]=(XRectangle){pos,pos+5,DRAG_CARD_WIDTH,DRAG_CARD_HEIGHT-10};
+        }
+        XShapeCombineRectangles(h->dpy,h->drag_preview,ShapeBounding,0,0,cards,n,ShapeSet,Unsorted);
+        if (major>1 || (major==1 && minor>=1))
+            XShapeCombineRectangles(h->dpy,h->drag_preview,ShapeInput,0,0,NULL,0,ShapeSet,Unsorted);
+    }
+    XMapRaised(h->dpy,h->drag_preview);
+}
+
+static void preview_destroy(Host *h)
+{
+    if (!h->drag_preview) return;
+    XDestroyWindow(h->dpy,h->drag_preview);
+    h->drag_preview=None;
+}
+
+void host_drag(Host *h, const GPtrArray *paths, const Entry *entry, int x, int y)
+{
+    if (!h || !paths->len) return;
+    if (h->drag_data) {ui_drag_ended(h->app->ui);return;}
     h->drag_data=uri_data(paths,"","\r\n");
-    h->drag_dropped=FALSE;
+    h->drag_paths=g_ptr_array_ref((GPtrArray *)paths);
     XSetSelectionOwner(h->dpy,h->a[XDND_SELECTION],h->window,h->time);
     if (XGrabPointer(h->dpy,h->window,False,PointerMotionMask|ButtonReleaseMask,GrabModeAsync,
-                     GrabModeAsync,None,None,h->time)!=GrabSuccess) {
+                     GrabModeAsync,None,h->grabbing,h->time)!=GrabSuccess ||
+        XGetSelectionOwner(h->dpy,h->a[XDND_SELECTION])!=h->window) {
         host_drag_cancel(h);
+        return;
     }
+    XGrabKeyboard(h->dpy,h->window,False,GrabModeAsync,GrabModeAsync,h->time);
+    int xr,yr;
+    Window child;
+    XTranslateCoordinates(h->dpy,h->window,h->root,x,y,&xr,&yr,&child);
+    preview_create(h,entry,paths->len,xr,yr);
 }
 
 void host_drag_cancel(Host *h)
 {
-    if (!h) return;
-    if (!h->drag_dropped && h->drag_target!=h->window)
-        send_client(h,h->drag_target,h->a[LEAVE],0,0,0,0);
-    h->drag_target=None;
-    XUngrabPointer(h->dpy,h->time);
+    if (!h || !h->drag_data) return;
+    if (!h->drag_dropped) drag_send(h,h->a[LEAVE],0,0,0,0);
+    h->drag_peer=h->drag_target=None;
+    if (!h->drag_release_time) {
+        XUngrabPointer(h->dpy,h->time);
+        XUngrabKeyboard(h->dpy,h->time);
+    }
+    preview_destroy(h);
     if (XGetSelectionOwner(h->dpy,h->a[XDND_SELECTION])==h->window)
         XSetSelectionOwner(h->dpy,h->a[XDND_SELECTION],None,h->time);
     g_clear_pointer(&h->drag_data,g_bytes_unref);
-    h->drag_dropped=FALSE;
-    if (h->app->ui) ui_drag_ended(h->app->ui);
+    g_clear_pointer(&h->drag_paths,g_ptr_array_unref);
+    h->drag_dropped=h->drag_pending=h->drag_ok=FALSE;
+    h->drag_retry_at=0;
+    h->drag_release_time=CurrentTime;
+    ui_drop_leave(h->app->ui);
+    ui_drag_ended(h->app->ui);
+}
+
+static void drag_finish_release(Host *h)
+{
+    if (!h->drag_release_time || h->drag_pending || h->drag_dropped || h->drag_retry_at) return;
+    if (h->drag_ok && h->drag_target) {
+        drag_send(h,h->a[DROP],0,h->drag_release_time,0,0);
+        h->drag_dropped=TRUE;
+        h->drag_expires=g_get_monotonic_time()+5000000;
+    } else host_drag_cancel(h);
 }
 
 static void drag_release(Host *h, XButtonEvent *event)
 {
     XUngrabPointer(h->dpy,event->time);
+    XUngrabKeyboard(h->dpy,event->time);
+    preview_destroy(h);
+    drag_motion(h,event->x_root,event->y_root,event->state);
+    h->drag_release_time=event->time;
     if (h->drag_target==h->window) {
-        gsize size=0;
-        const char *data=g_bytes_get_data(h->drag_data,&size);
-        char *text=g_strndup(data,size);
-        gboolean ignored;
-        GPtrArray *paths=parse_uris(text,h->a[URI],h,&ignored);
-        ui_drop(h->app->ui,paths,event->x,event->y,h->drag_move);
-        g_free(text);
+        g_autofree char *dest=ui_drop_target(h->app->ui,event->x,event->y);
+        GPtrArray *paths=g_ptr_array_new_with_free_func(g_free);
+        for (guint i=0;i<h->drag_paths->len;++i)
+            g_ptr_array_add(paths,g_strdup(h->drag_paths->pdata[i]));
+        ui_drop(h->app->ui,paths,dest,h->drag_position.action==h->a[MOVE_ACTION]);
         host_drag_cancel(h);
-    } else if (h->drag_ok&&h->drag_target) {
-        send_client(h,h->drag_target,h->a[DROP],0,event->time,0,0);
-        h->drag_dropped=TRUE;
-        h->drag_expires=g_get_monotonic_time()+5000000;
+    } else {
         ui_drag_ended(h->app->ui);
-    } else host_drag_cancel(h);
+        h->drag_expires=g_get_monotonic_time()+1000000;
+        drag_finish_release(h);
+    }
 }
 
 static gboolean offers_uri(Host *h, XClientMessageEvent *e)
@@ -547,28 +686,48 @@ static void client_event(Host *h, XClientMessageEvent *e)
     Atom type=e->message_type;
     if (type==h->a[WM_PROTOCOLS]&&(Atom)e->data.l[0]==h->a[WM_DELETE]) {
         app_action(h->app,ACT_CLOSE_WINDOW);
-    } else if (type==h->a[ENTER]) {
+    } else if (type==h->a[ENTER] && !h->drop_to) {
+        ui_drop_leave(h->app->ui);
         h->drop_source=e->data.l[0];
         h->drop_ok=offers_uri(h,e);
-    } else if (type==h->a[STATUS]&&(Window)e->data.l[0]==h->drag_target) {
+        h->drop_x=h->drop_y=-1;
+    } else if (type==h->a[STATUS] && h->drag_pending &&
+               ((Window)e->data.l[0]==h->drag_target || (Window)e->data.l[0]==h->drag_peer)) {
+        h->drag_pending=FALSE;
         h->drag_ok=e->data.l[1]&1;
-    } else if (type==h->a[FINISHED]&&(Window)e->data.l[0]==h->drag_target) {
+        drag_position(h,FALSE);
+        /* Chromium can decline the first position before its page's drag handlers have replied. */
+        if (!h->drag_pending && !h->drag_ok && !h->drag_retried)
+            h->drag_retry_at=g_get_monotonic_time()+120000;
+        drag_finish_release(h);
+    } else if (type==h->a[FINISHED] && h->drag_dropped &&
+               ((Window)e->data.l[0]==h->drag_target || (Window)e->data.l[0]==h->drag_peer)) {
         host_drag_cancel(h);
     } else if (h->drop_source&&(Window)e->data.l[0]==h->drop_source) {
-        if (type==h->a[POSITION]) {
+        if (type==h->a[POSITION] && !h->drop_to) {
             int x=(int16_t)((e->data.l[2]>>16)&65535), y=(int16_t)(e->data.l[2]&65535);
             Window child;
             XTranslateCoordinates(h->dpy,h->root,h->window,x,y,&h->drop_x,&h->drop_y,&child);
-            h->drop_move=(Atom)e->data.l[4]==h->a[MOVE_ACTION];
-            gboolean ok=h->drop_ok&&ui_drop_available(h->app->ui,h->drop_x,h->drop_y);
+            if (h->app->dirty) redraw(h);
+            if (h->drop_ok) ui_drop_motion(h->app->ui,h->drop_x,h->drop_y,NULL);
+            g_autofree char *dest=h->drop_ok?ui_drop_target(h->app->ui,h->drop_x,h->drop_y):NULL;
+            gboolean ok=dest!=NULL;
+            h->drop_move=(Atom)e->data.l[4]==h->a[MOVE_ACTION] && g_strcmp0(dest,UI_DROP_FAVORITES);
             send_client(h,h->drop_source,h->a[STATUS],ok?3:2,0,0,
                         ok?h->a[h->drop_move?MOVE_ACTION:COPY_ACTION]:None);
-        } else if (type==h->a[DROP]) {
-            if (h->drop_ok&&ui_drop_available(h->app->ui,h->drop_x,h->drop_y)) {
+        } else if (type==h->a[DROP] && !h->drop_to) {
+            if (h->app->dirty) redraw(h);
+            h->drop_to=h->drop_ok?ui_drop_target(h->app->ui,h->drop_x,h->drop_y):NULL;
+            ui_drop_leave(h->app->ui);
+            if (h->drop_to) {
+                h->drop_expires=g_get_monotonic_time()+5000000;
                 h->time=e->data.l[2];
                 convert(h,h->a[XDND_SELECTION],h->a[URI],h->a[XDND_DATA]);
             } else complete_drop(h,FALSE);
-        } else if (type==h->a[LEAVE]) h->drop_source=None;
+        } else if (type==h->a[LEAVE] && !h->drop_to) {
+            h->drop_source=None;
+            ui_drop_leave(h->app->ui);
+        }
     }
 }
 
@@ -577,10 +736,11 @@ static gboolean match_binding(Host *h, KeySym key, KeySym key_without_shift, uns
     App *app=h->app;
     gboolean menu=ui_menu_active(app->ui);
     gboolean editing=!menu&&app->field!=NORMAL;
-    gboolean normal=!menu&&!editing&&!app->bulk&&!app->deferred&&!app->confirm_path&&!app->purge;
+    gboolean dragging=h->drag_data&&!h->drag_release_time;
+    gboolean normal=!dragging&&!menu&&!editing&&!app->bulk&&!app->deferred&&!app->confirm_path&&!app->purge;
     for (guint i=0;i<h->bindings->len;++i) {
         Binding *b=&g_array_index(h->bindings,Binding,i);
-        gboolean edit_binding=editing&&(b->action==ACT_LOCATION||(b->action==ACT_SEARCH&&mods!=0));
+        gboolean edit_binding=!dragging&&editing&&(b->action==ACT_LOCATION||(b->action==ACT_SEARCH&&mods!=0));
         if (!normal&&!edit_binding&&b->action!=ACT_CLOSE_WINDOW) continue;
         if ((key==b->key&&((mods==b->modifiers)||
             (key!=key_without_shift&&(mods&~ShiftMask)==b->modifiers))) ||
@@ -606,7 +766,9 @@ static void keypress(Host *h, XKeyEvent *e)
     if (key==NoSymbol) key=plain;
     unsigned mods=e->state&(ControlMask|ShiftMask|Mod1Mask|Mod4Mask);
     h->time=e->time;
-    if (!match_binding(h,key,plain,mods)) ui_key(h->app->ui,key,mods,input,n);
+    if (!match_binding(h,key,plain,mods) &&
+        ((!h->drag_data||h->drag_release_time)||key==XK_Escape))
+        ui_key(h->app->ui,key,mods,input,n);
 }
 
 static void resize(Host *h, int width, int height)
@@ -648,13 +810,23 @@ static void event(Host *h, XEvent *e)
         break;
     case FocusIn: if (h->ic) XSetICFocus(h->ic); break;
     case FocusOut: if (h->ic) XUnsetICFocus(h->ic); break;
-    case KeyPress: keypress(h,&e->xkey); break;
+    case KeyPress: case KeyRelease:
+        if (e->type==KeyPress) keypress(h,&e->xkey);
+        if (h->drag_data && !h->drag_release_time) {
+            h->time=e->xkey.time;
+            Window root,child;
+            int x,y,wx,wy;
+            unsigned state;
+            if (XQueryPointer(h->dpy,h->root,&root,&child,&x,&y,&wx,&wy,&state))
+                drag_motion(h,x,y,state);
+        }
+        break;
     case ButtonPress: case ButtonRelease: {
         XButtonEvent *b=&e->xbutton;
         h->time=b->time;
         /* Selection and navigation can change the layout between X events. */
         if (h->app->dirty) redraw(h);
-        if (e->type==ButtonRelease&&b->button==Button1&&h->drag_data&&!h->drag_dropped)
+        if (e->type==ButtonRelease&&b->button==Button1&&h->drag_data&&!h->drag_release_time)
             drag_release(h,b);
         else ui_pointer(h->app->ui,b->x,b->y,b->button,e->type==ButtonPress,b->state,b->time);
         break;
@@ -662,11 +834,14 @@ static void event(Host *h, XEvent *e)
     case MotionNotify:
         h->time=e->xmotion.time;
         ui_motion(h->app->ui,e->xmotion.x,e->xmotion.y,e->xmotion.state);
-        if (h->drag_data&&!h->drag_dropped) drag_motion(h,e->xmotion.x_root,e->xmotion.y_root,e->xmotion.state);
+        if (h->drag_data&&!h->drag_release_time) drag_motion(h,e->xmotion.x_root,e->xmotion.y_root,e->xmotion.state);
         break;
     case EnterNotify: h->inside=TRUE; break;
     case LeaveNotify: h->inside=FALSE; ui_leave(h->app->ui); break;
     case SelectionRequest: selection_request(h,&e->xselectionrequest); break;
+    case SelectionClear:
+        if (e->xselectionclear.selection==h->a[XDND_SELECTION]) host_drag_cancel(h);
+        break;
     case SelectionNotify: selection_received(h,&e->xselection); break;
     case PropertyNotify: property_event(h,&e->xproperty); break;
     case ClientMessage: client_event(h,&e->xclient); break;
@@ -729,7 +904,9 @@ static gboolean tick(gpointer data)
         h->app->notice_until=0;
         h->app->dirty=TRUE;
     }
-    if (h->drag_dropped&&now>=h->drag_expires) host_drag_cancel(h);
+    if (h->drag_release_time&&now>=h->drag_expires) host_drag_cancel(h);
+    if (h->drag_retry_at&&now>=h->drag_retry_at) drag_position(h,TRUE);
+    if (h->drop_expires&&now>=h->drop_expires&&!(h->receive.bytes&&h->receive.drop)) complete_drop(h,FALSE);
     if (h->receive.bytes&&now>=h->receive.expires) {
         if (h->receive.drop) complete_drop(h,FALSE);
         g_clear_pointer(&h->receive.bytes,g_byte_array_unref);
@@ -738,6 +915,9 @@ static gboolean tick(gpointer data)
         Outgoing *send=h->outgoing->pdata[i-1];
         if (send->expires<=now) g_ptr_array_remove_index_fast(h->outgoing,i-1);
     }
+    if (h->app->dirty && ((h->drop_source && !h->drop_to) || h->drag_target==h->window))
+        redraw(h);
+    ui_drop_tick(h->app->ui,now);
     if (h->app->dirty || (h->app->job&&now-h->frame_at>100000) ||
         (h->inside&&now-h->frame_at>600000)) {
         redraw(h);
@@ -778,6 +958,7 @@ static void setup_properties(Host *h)
     const char *title=a->pick.title?a->pick.title:"Dirlane";
     unsigned long protocol=5;
     XChangeProperty(h->dpy,h->window,h->a[AWARE],XA_ATOM,32,PropModeReplace,(unsigned char *)&protocol,1);
+    XChangeProperty(h->dpy,h->window,h->a[DIRLANE_WINDOW],XA_CARDINAL,32,PropModeReplace,(unsigned char *)&protocol,1);
     XStoreName(h->dpy,h->window,title);
     XChangeProperty(h->dpy,h->window,h->a[NET_NAME],h->a[UTF8],8,PropModeReplace,(const unsigned char *)title,strlen(title));
     XClassHint hint={"dirlane",a->pick.mode==BROWSE?"Dirlane":"DirlanePicker"};
@@ -802,6 +983,42 @@ static void setup_properties(Host *h)
             }
         }
     }
+}
+
+static Cursor grabbing_cursor(Host *h)
+{
+    static const char *const hand[] = {
+        "       ##",
+        "    ###+###",
+        "   #++#++#+##",
+        "   #++#++#++##",
+        " ###+#++#++#++#",
+        "#++#++++++++++#",
+        "#++#++++++++++#",
+        " #+++##+++++++#",
+        " #++#+++++++++#",
+        "  #+++++++++++#",
+        "   #+++++++++#",
+        "    #++++++++#",
+        "     #++++++#",
+        "     #++++++#",
+        "     ########",
+    };
+    enum { WIDTH = 16, HEIGHT = ARRAY_SIZE(hand), STRIDE = WIDTH / 8 };
+    char source[HEIGHT * STRIDE]={0}, mask[HEIGHT * STRIDE]={0};
+    for (unsigned y=0;y<HEIGHT;++y)
+        for (unsigned x=0;hand[y][x];++x) {
+            unsigned byte=y*STRIDE+x/8, bit=1u<<(x%8);
+            if (hand[y][x]!=' ') mask[byte]|=bit;
+            if (hand[y][x]=='#') source[byte]|=bit;
+        }
+    Pixmap src=XCreateBitmapFromData(h->dpy,h->root,source,WIDTH,HEIGHT);
+    Pixmap alpha=XCreateBitmapFromData(h->dpy,h->root,mask,WIDTH,HEIGHT);
+    XColor black={0},white={.red=65535,.green=65535,.blue=65535};
+    Cursor cursor=XCreatePixmapCursor(h->dpy,src,alpha,&black,&white,8,7);
+    XFreePixmap(h->dpy,src);
+    XFreePixmap(h->dpy,alpha);
+    return cursor;
 }
 
 int host_run(App *a, gboolean primary)
@@ -836,7 +1053,7 @@ int host_run(App *a, gboolean primary)
     h.height=MIN(a->config.height,DisplayHeight(h.dpy,h.screen));
     int x=MAX(0,(DisplayWidth(h.dpy,h.screen)-h.width)/2),y=MAX(0,(DisplayHeight(h.dpy,h.screen)-h.height)/2);
     h.window=XCreateSimpleWindow(h.dpy,h.root,x,y,h.width,h.height,0,0,BlackPixel(h.dpy,h.screen));
-    long mask=ExposureMask|StructureNotifyMask|KeyPressMask|ButtonPressMask|ButtonReleaseMask|PointerMotionMask|
+    long mask=ExposureMask|StructureNotifyMask|KeyPressMask|KeyReleaseMask|ButtonPressMask|ButtonReleaseMask|PointerMotionMask|
               EnterWindowMask|LeaveWindowMask|FocusChangeMask|PropertyChangeMask;
     XSetLocaleModifiers("");
     h.im=XOpenIM(h.dpy,NULL,NULL,NULL);
@@ -854,6 +1071,7 @@ int host_run(App *a, gboolean primary)
     h.cursors[0]=XCreateFontCursor(h.dpy,XC_left_ptr);
     h.cursors[1]=XCreateFontCursor(h.dpy,XC_sb_h_double_arrow);
     h.cursors[2]=XCreateFontCursor(h.dpy,XC_xterm);
+    h.grabbing=grabbing_cursor(&h);
     h.window_surface=cairo_xlib_surface_create(h.dpy,h.window,DefaultVisual(h.dpy,h.screen),h.width,h.height);
     resize(&h,h.width,h.height);
     if (primary) register_ipc(&h,g_get_monotonic_time());
@@ -882,6 +1100,7 @@ int host_run(App *a, gboolean primary)
     g_clear_pointer(&h.clipboard_uri,g_bytes_unref);
     g_clear_pointer(&h.clipboard_gnome,g_bytes_unref);
     g_clear_pointer(&h.receive.bytes,g_byte_array_unref);
+    g_free(h.drop_to);
     g_ptr_array_unref(h.outgoing);
     g_array_unref(h.bindings);
     a->host=NULL;

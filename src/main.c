@@ -71,12 +71,13 @@ static char *status(App *app)
     g_autofree char *free_bytes=app->free_known?g_strdup_printf("%" G_GUINT64_FORMAT,app->free_bytes):g_strdup("null");
     char *json=g_strdup_printf(
         "{\"location\":%s,\"pendingLocation\":%s,\"view\":\"%s\",\"sort\":\"%s\","
-        "\"descending\":%s,\"zoom\":%d,\"hidden\":%s,\"thumbnails\":%s,\"inspector\":%s,"
+        "\"descending\":%s,\"zoom\":%d,\"hidden\":%s,\"showParent\":%s,\"thumbnails\":%s,\"inspector\":%s,"
         "\"autoInspector\":%s,\"sidebarWidth\":%d,\"inspectorWidth\":%d,"
         "\"query\":%s,\"visible\":%u,\"visibleBytes\":%" G_GUINT64_FORMAT ",\"freeBytes\":%s,"
         "\"selected\":%s,\"selectedBytes\":%" G_GUINT64_FORMAT ",\"busy\":%s,\"notice\":%s}",
         path,pending,view_names[app->view],column_names[app->sort],app->descending?"true":"false",
-        app->zoom,app->hidden?"true":"false",app->thumbs?"true":"false",app_show_inspector(app)?"true":"false",
+        app->zoom,app->hidden?"true":"false",app->show_parent?"true":"false",app->thumbs?"true":"false",
+        app_show_inspector(app)?"true":"false",
         app->auto_inspector?"true":"false",app->sidebar_width,app->inspector_width,
         query,app->visible->len,app->visible_bytes,free_bytes,paths,model_selected_bytes(app),
         app->busy||app->job?"true":"false",notice);
@@ -88,7 +89,7 @@ static char *status(App *app)
 static const char commands[]=
     "status | list [OFFSET [LIMIT]] | selection | focus | quit\n"
     "go DIRECTORY | reveal FILE... | properties FILE... | select FILE...\n"
-    "search TEXT | view details|icons|compact | sort COLUMN [asc|desc]\n"
+    "search TEXT | view details|icons|compact|sequence|tree | sort COLUMN [asc|desc]\n"
     "action ACTION | favorite DIRECTORY [LABEL] | unfavorite DIRECTORY | favorites\n"
     "mkdir NAME | rename NEW_NAME [FILE] | restore | cancel\n"
     "bulk plan | bulk configure PREFIX SUFFIX START DIGITS RANDOM before|after|both|neither\n"
@@ -305,7 +306,8 @@ char *command(App *app,int argc,const char *const *argv,gboolean *success)
     }
     if (!strcmp(verb,"rename")&&(argc==2||argc==3)) {
         Entry *current=model_single_selection(app);
-        char *path=argc==3?absolute(argv[2],app->location):current?g_strdup(current->path):NULL;
+        char *path=argc==3?absolute(argv[2],app->location):
+                   current&&!current->parent?g_strdup(current->path):NULL;
         GError *error=NULL;
         char *result=NULL;
         if (!path) {*success=FALSE;return g_strdup("Select a file or pass a file path.");}

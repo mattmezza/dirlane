@@ -288,7 +288,14 @@ void app_accept(App *app)
             g_free(name);
             return;
         }
-        char *path = g_build_filename(app->location, name, NULL);
+        Entry *entry = model_cursor(app);
+        const char *folder = app->location;
+        g_autofree char *parent = NULL;
+        if ((app->view == SEQUENCE || app->view == TREE) && entry && !entry->parent) {
+            if (entry->directory) folder = entry->path;
+            else if (entry->depth) folder = parent = g_path_get_dirname(entry->path);
+        }
+        char *path = g_build_filename(folder, name, NULL);
         g_free(name);
         struct stat info;
         if (!g_lstat(path, &info)) {
@@ -685,7 +692,7 @@ void app_action(App *app, Action action)
         if (browsing(app)) {
             Entry *entry = model_single_selection(app);
             if (g_hash_table_size(app->selected) > 1) bulk_start(app);
-            else if (entry) app_field(app, RENAME, entry->label, entry->path);
+            else if (entry && !entry->parent) app_field(app, RENAME, entry->label, entry->path);
         }
         break;
     case ACT_COPY: case ACT_CUT: case ACT_COPY_PATH: {
@@ -703,9 +710,15 @@ void app_action(App *app, Action action)
         app->hidden = !app->hidden;
         model_filter(app); state_write(app, SAVE_HIDDEN, NAME);
         break;
-    case ACT_DETAILS: case ACT_ICONS: case ACT_COMPACT:
+    case ACT_PARENT:
+        app->show_parent = !app->show_parent;
+        model_filter(app); state_write(app, SAVE_PARENT, NAME);
+        break;
+    case ACT_DETAILS: case ACT_ICONS: case ACT_COMPACT: case ACT_SEQUENCE: case ACT_TREE:
+        if (app->view != (View)(action - ACT_DETAILS)) model_listing_reset(app);
         app->view = action - ACT_DETAILS;
         app->data_scroll = 0;
+        model_filter(app);
         state_write(app, SAVE_VIEW, NAME);
         break;
     case ACT_ZOOM_IN: case ACT_ZOOM_OUT: case ACT_ZOOM_RESET:

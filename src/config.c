@@ -7,21 +7,21 @@
 #include <sys/file.h>
 #include <unistd.h>
 
-const char *const view_names[] = {"details", "icons", "compact"};
+const char *const view_names[] = {"details", "icons", "compact", "sequence", "tree"};
 const char *const column_names[] = {"name", "size", "type", "modified", "created", "permissions", "owner"};
 const char *const column_labels[] = {"Name", "Size", "Type", "Date modified", "Date created", "Permissions", "Owner"};
 const char *const color_names[] = {"background", "sidebar", "surface", "foreground", "muted", "border", "accent", "selectionText", "error"};
 const char *const color_defaults[] = {"#181214", "#1f191b", "#292124", "#fafafe", "#a8a7ac", "#40373b", "#f7b58a", "#181214", "#ff6546"};
 const char *const action_names[] = {
     "back", "forward", "up", "home", "refresh", "terminal", "new-folder", "location",
-    "search", "trash", "rename", "copy", "cut", "paste", "copy-path", "hidden",
-    "details", "icons", "compact", "zoom-in", "zoom-out", "zoom-reset", "inspector",
+    "search", "trash", "rename", "copy", "cut", "paste", "copy-path", "hidden", "parent-folder",
+    "details", "icons", "compact", "sequence", "tree", "zoom-in", "zoom-out", "zoom-reset", "inspector",
     "preview", "select-all", "new-window", "undo", "thumbnails", "close-window",
 };
 static const char *const action_defaults[] = {
     "Alt+Left", "Alt+Right", "Alt+Up", "Alt+Home", "F5", "Ctrl+Alt+t", "Ctrl+Shift+n",
     "Ctrl+l", "slash", "Delete;BackSpace", "Shift+Return", "Ctrl+c", "Ctrl+x", "Ctrl+v",
-    "Ctrl+Shift+c", "Ctrl+h", "Ctrl+1", "Ctrl+2", "Ctrl+3",
+    "Ctrl+Shift+c", "Ctrl+h", "Ctrl+Shift+h", "Ctrl+1", "Ctrl+2", "Ctrl+3", "Ctrl+4", "Ctrl+5",
     "Ctrl+plus;Ctrl+equal;Ctrl+KP_Add", "Ctrl+minus;Ctrl+KP_Subtract",
     "Ctrl+0", "F4", "space", "Ctrl+a", "Ctrl+n", "Ctrl+z", "Ctrl+t", "Ctrl+w",
 };
@@ -155,6 +155,7 @@ void settings_init(Settings *s, const char *override)
     s->zoom = integer(f, "listing", "zoom", 100, 60, 200);
     s->thumbnail_limit = integer(f, "listing", "thumbnail-limit-mib", 32, 1, 256);
     s->double_click = integer(f, "navigation", "double-click-ms", 350, 100, 1000);
+    s->drag_hover_ms = integer(f, "navigation", "drag-hover-ms", 1500, 0, 60000);
     char *view = string(f, "listing", "mode", "details");
     char *sort = string(f, "listing", "sort", "name");
     char *conflict = string(f, "operations", "on-conflict", "ask");
@@ -186,6 +187,7 @@ void settings_init(Settings *s, const char *override)
     s->descending = boolean(f, "listing", "descending", FALSE);
     s->dirs_first = boolean(f, "listing", "directories-first", TRUE);
     s->hidden = boolean(f, "listing", "show-hidden", FALSE);
+    s->show_parent = boolean(f, "listing", "show-parent", FALSE);
     s->thumbnails = boolean(f, "listing", "thumbnails", TRUE);
     s->inspector = boolean(f, "window", "inspector", FALSE);
     s->auto_inspector = boolean(f, "window", "auto-inspector", TRUE);
@@ -240,6 +242,7 @@ static void read_folder(App *a, GKeyFile *state, const char *group)
     a->sort = s->sort;
     a->descending = s->descending;
     a->hidden = s->hidden;
+    a->show_parent = s->show_parent;
     a->thumbs = s->thumbnails;
     a->zoom = s->zoom;
     memcpy(a->column_widths, s->widths, sizeof a->column_widths);
@@ -248,6 +251,7 @@ static void read_folder(App *a, GKeyFile *state, const char *group)
     a->sort = integer(state, group, "sort", a->sort, 0, COLUMN_COUNT - 1);
     a->descending = boolean(state, group, "descending", a->descending);
     a->hidden = boolean(state, group, "hidden", a->hidden);
+    a->show_parent = boolean(state, group, "show-parent", a->show_parent);
     a->thumbs = boolean(state, group, "thumbnails", a->thumbs);
     a->zoom = integer(state, group, "zoom", a->zoom, 60, 200);
     for (int i = 0; i < COLUMN_COUNT; ++i)
@@ -370,6 +374,30 @@ static void save_state(App *a, GKeyFile *state, int fd)
     close(fd);
 }
 
+static char *sequence_width_group(App *a, const char *path)
+{
+    return a->pick.mode == BROWSE && a->config.remember_layout ? folder_group(path) : NULL;
+}
+
+int state_sequence_width(App *a, const char *path)
+{
+    g_autofree char *group = sequence_width_group(a, path);
+    if (!group) return 0;
+    g_autoptr(GKeyFile) state = state_file(a);
+    return integer(state, group, "sequence-width", 0, SEQUENCE_MIN_WIDTH, SEQUENCE_MAX_WIDTH);
+}
+
+void state_save_sequence_width(App *a, const char *path, int width)
+{
+    g_autofree char *group = sequence_width_group(a, path);
+    if (!group) return;
+    int fd = lock_state(a);
+    if (fd < 0) return;
+    GKeyFile *state = state_file(a);
+    g_key_file_set_integer(state, group, "sequence-width", width);
+    save_state(a, state, fd);
+}
+
 void state_write(App *a, StateChange change, Column column)
 {
     if (a->pick.mode != BROWSE || !a->config.remember_layout) return;
@@ -389,6 +417,7 @@ void state_write(App *a, StateChange change, Column column)
         g_key_file_set_boolean(state, folder, "descending", a->descending);
         break;
     case SAVE_HIDDEN: g_key_file_set_boolean(state, folder, "hidden", a->hidden); break;
+    case SAVE_PARENT: g_key_file_set_boolean(state, folder, "show-parent", a->show_parent); break;
     case SAVE_THUMBS: g_key_file_set_boolean(state, folder, "thumbnails", a->thumbs); break;
     case SAVE_ZOOM: g_key_file_set_integer(state, folder, "zoom", a->zoom); break;
     case SAVE_WIDTH: g_key_file_set_integer(state, folder, column_names[column], a->column_widths[column]); break;

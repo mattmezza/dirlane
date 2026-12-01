@@ -181,11 +181,12 @@ def test_explorer(home):
     key(win, "shift+Return")
     typing(win, "report")
     key(win, "Return")
-    wait_file(home / "report.txt")
+    wait_for(lambda: status()["selected"] == [str(home / "report.txt")], "Show the renamed row")
     report_y = 103 + 30 * next(i for i, row in enumerate(rows()) if row["name"] == "report.txt")
     click(win, 300, report_y, 3)
     key(win, *["Down"] * 7, "Return")
-    assert run("xclip", "-selection", "clipboard", "-o").decode().strip() == str(home / "report.txt")
+    wait_for(lambda: run("xclip", "-selection", "clipboard", "-o", stderr=sp.DEVNULL).decode().strip()
+             == str(home / "report.txt"), "Copy path from the context menu")
     ctl("select", "report.txt", "two.txt")
     assert status()["selectedBytes"] == 5 and not status()["inspector"]
     click(win, 300, report_y, 3)
@@ -348,8 +349,8 @@ def test_windows_and_trash(home):
     second = wait_for(lambda: next(iter(windows() - {first}), None), "Open a second window")
     assert status()["location"] == str(source)
     click(second, 1055, 26)
-    key(second, *["Down"] * 7, "Return")
-    assert not saved_state().getboolean("layout", "auto-inspector")
+    key(second, "Up", "Up", "Return")
+    wait_for(lambda: not saved_state().getboolean("layout", "auto-inspector"), "Toggle automatic inspector in View menu")
     key(second, "ctrl+n")
     third = wait_for(lambda: next(iter(windows() - {first, second}), None), "New window shortcut")
     key(second, "ctrl+l", "ctrl+w")
@@ -402,6 +403,161 @@ def picked(win, filename):
     key(win, "slash")
     typing(win, filename)
     key(win, "Return", "Return")
+
+
+def test_sequence_widths(home):
+    root = home / "sequence-test"
+    folder = root / "A"
+    nested = folder / "B" / "C"
+    nested.mkdir(parents=True)
+    config = root / "dirlane.ini"
+    config.write_text(
+        "[window]\nwidth=900\nheight=420\nsidebar=false\nauto-inspector=false\n"
+        "[listing]\nmode=sequence\n"
+    )
+    args = (BIN, "--config", config, root)
+    process = start(*args)
+    win = window("Dirlane")
+    wait_for(lambda: any(r["path"] == str(folder) for r in rows()), "Sequence root visible")
+    drag(win, (232, 150), (302, 150))
+    wait_for(lambda: saved_state().getint("folder " + root.as_uri(), "sequence-width", fallback=0) == 304,
+             "Persist the resized root width")
+    click(win, 275, 67)
+    wait_for(lambda: any(r["path"] == str(nested.parent) for r in rows()), "Open the resized root's child")
+    drag(win, (536, 150), (506, 150))
+    wait_for(lambda: saved_state().getint("folder " + folder.as_uri(), "sequence-width", fallback=0) == 204,
+             "Persist the resized child width under its own path")
+    key(win, "ctrl+w")
+    assert process.wait(timeout=5) == 0
+
+    process = start(*args)
+    win = window("Dirlane")
+    wait_for(lambda: any(r["path"] == str(folder) for r in rows()), "Reopen Sequence")
+    click(win, 275, 67)
+    wait_for(lambda: any(r["path"] == str(nested.parent) for r in rows()), "Restore the root width after restart")
+    click(win, 480, 67)
+    wait_for(lambda: any(r["path"] == str(nested) for r in rows()), "Reopen the third column")
+    click(win, 520, 67)
+    wait_for(lambda: status()["selected"] == [str(nested)], "Restore the child width after restart")
+    ctl("go", str(folder))
+    wait_for(lambda: status()["location"] == str(folder), "Open the second folder as root")
+    click(win, 45, 67)
+    wait_for(lambda: any(r["path"] == str(nested) for r in rows()), "Open a child from the new root")
+    click(win, 215, 67)
+    wait_for(lambda: status()["selected"] == [str(nested)], "Restore the same width when a folder becomes root")
+    key(win, "ctrl+w")
+    assert process.wait(timeout=5) == 0
+
+
+def test_listing_and_drag(home):
+    root = home / "drag-test"
+    source, target = root / "source", root / "target"
+    folder = source / "A"
+    deep = folder / "B" / "C" / "D"
+    deep.mkdir(parents=True)
+    target.mkdir()
+    (deep / "leaf.txt").touch()
+    for n in range(35):
+        (folder / f"line-{n:02}.txt").touch()
+    for name in ("copy.txt", "move-one.txt", "move-two.txt", "spring.txt"):
+        (source / name).write_text(name)
+    (folder / "landing").mkdir()
+
+    config = root / "dirlane.ini"
+    config.write_text(
+        "[window]\nwidth=560\nheight=420\nsidebar=false\nauto-inspector=false\n"
+        "[navigation]\ndrag-hover-ms=300\n"
+    )
+    a = start(BIN, "--config", config, source)
+    first = window("Dirlane")
+    wait_for(lambda: status()["location"] == str(source), "Drag source window")
+    run("xdotool", "windowmove", first, "10", "50")
+
+    key(first, "ctrl+shift+h", "ctrl+4")
+    wait_for(lambda: status()["view"] == "sequence" and status()["showParent"], "Sequence and parent toggle")
+    assert [r["name"] for r in rows()][:2] == ["..", "A"]
+    wait_for(lambda: saved_state().getboolean("folder " + source.as_uri(), "show-parent"), "Persist parent display")
+    click(first, 45, 96)
+    wait_for(lambda: any(r["path"] == str(folder / "B") for r in rows()), "Select folder to open second column")
+    assert sum(r["name"] == ".." for r in rows()) == 1
+    click(first, 280, 67, 5)
+    click(first, 280, 67)
+    wait_for(lambda: status()["selected"] == [str(folder / "line-01.txt")], "Scroll only the second column")
+    click(first, 280, 67, 4)
+    click(first, 280, 67)
+    wait_for(lambda: any(r["name"] == "C" for r in rows()), "Open third sequence column")
+    key(first, "Right")
+    wait_for(lambda: any(r["name"] == "D" for r in rows()), "Open fourth sequence column")
+    key(first, "Right")
+    wait_for(lambda: any(r["name"] == "leaf.txt" for r in rows()), "Expand deeper sequence with keyboard")
+    assert sum(r["name"] == ".." for r in rows()) == 1
+    run("xdotool", "mousemove", "--window", first, "20", "250", "keydown", "Shift_L",
+        "click", "--repeat", "18", "4", "keyup", "Shift_L")
+    click(first, 45, 67)
+    key(first, "Return")
+    wait_for(lambda: status()["location"] == str(root), "Scroll back to root column and navigate through parent")
+    ctl("go", str(source))
+    wait_for(lambda: status()["location"] == str(source), "Return to drag source")
+    key(first, "ctrl+5")
+    click(first, 12, 132)
+    wait_for(lambda: any(r["path"] == str(folder / "B") for r in rows()), "Tree expands in place")
+    assert sum(r["name"] == ".." for r in rows()) == 1
+    click(first, 28, 163)
+    wait_for(lambda: any(r["path"] == str(folder / "B" / "C") for r in rows()), "Expand nested tree folder")
+    (folder / "B" / "aa-live.txt").touch()
+    wait_for(lambda: any(r["name"] == "aa-live.txt" for r in rows()), "Expanded tree monitors changes")
+    click(first, 12, 132)
+    wait_for(lambda: not any(r["name"] == "B" for r in rows()), "Collapse tree descendants")
+    key(first, "ctrl+shift+h", "ctrl+1")
+    wait_for(lambda: status()["view"] == "details" and not status()["showParent"], "Hide parent again")
+
+    # Hover with no further motion. The first row in A is also a folder.
+    # Releasing at the original position must still land in A.
+    run("xdotool", "mousemove", "--window", first, "45", "222", "mousedown", "1",
+        "mousemove", "--window", first, "45", "102")
+    wait_for(lambda: status()["location"] == str(folder), "Spring-open the hovered folder")
+    run("xdotool", "mouseup", "1")
+    wait_file(folder / "spring.txt")
+    assert not (source / "spring.txt").exists()
+    ctl("go", str(source))
+    wait_for(lambda: status()["location"] == str(source), "Return after hover-open")
+
+    b = start(BIN, "--new-window", "--config", config, target)
+    second = wait_for(lambda: next(iter(windows() - {first}), None), "Drag destination window")
+    run("xdotool", "windowmove", second, "640", "50")
+    click(first, 45, 162)
+    run("xdotool", "keydown", "Control_L")
+    click(first, 45, 192)
+    run("xdotool", "keyup", "Control_L")
+    wait_for(lambda: len(status()["selected"]) == 2, "Select a drag stack")
+    run("xdotool", "mousemove", "--window", first, "45", "162", "mousedown", "1",
+        "mousemove", "--window", second, "80", "180")
+    ghost = window("Dirlane drag preview")
+    geometry = run("xdotool", "getwindowgeometry", "--shell", ghost).decode()
+    assert "WIDTH=225" in geometry and "HEIGHT=55" in geometry, geometry
+    run("xdotool", "mouseup", "1")
+    for name in ("move-one.txt", "move-two.txt"):
+        wait_file(target / name)
+        assert not (source / name).exists()
+    wait_for(lambda: status()["visible"] == 2, "Refresh source after cross-window move")
+
+    run("xdotool", "mousemove", "--window", first, "45", "132", "mousedown", "1",
+        "mousemove", "--window", second, "80", "180", "keydown", "Control_L", "mouseup", "1",
+        "keyup", "Control_L")
+    wait_file(target / "copy.txt")
+    assert (source / "copy.txt").exists()
+    run("xdotool", "windowfocus", first, "mousemove", "--window", first, "45", "132", "mousedown", "1",
+        "mousemove", "--window", first, "45", "102")
+    window("Dirlane drag preview")
+    run("xdotool", "key", "Escape", "mouseup", "1")
+    assert (source / "copy.txt").exists() and not (folder / "copy.txt").exists()
+    drag(first, (45, 132), (45, 102))
+    wait_file(folder / "copy.txt")
+    assert not (source / "copy.txt").exists()
+    key(second, "ctrl+w")
+    assert b.wait(timeout=5) == 0
+    ctl("quit")
+    assert a.wait(timeout=5) == 0
 
 
 def test_picker(home):
@@ -476,6 +632,11 @@ def main():
             test_windows_and_trash(home)
             test_picker(home)
             test_portal(home)
+            layout_state = fixture / "listing-state"
+            layout_state.mkdir()
+            os.environ["XDG_STATE_HOME"] = str(layout_state)
+            test_sequence_widths(home)
+            test_listing_and_drag(home)
         finally:
             for process in reversed(PROCESSES):
                 if process.poll() is None:

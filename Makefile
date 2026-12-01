@@ -3,10 +3,10 @@ PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 DATADIR ?= $(PREFIX)/share
 PKG_CONFIG ?= pkg-config
-VERSION ?= 0.2.3
+VERSION ?= 0.3.0
 BUILD ?= build
 
-PACKAGES = x11 cairo-xlib pangocairo fontconfig gio-unix-2.0 libarchive libwebp
+PACKAGES = x11 xext cairo-xlib pangocairo fontconfig gio-unix-2.0 libarchive libwebp
 CPPFLAGS += -D_GNU_SOURCE -DDIRLANE_DATA_DIR='"$(DATADIR)/dirlane"' -Isrc -Iassets \
             -Ivendor/cui -isystem vendor/stb $(shell $(PKG_CONFIG) --cflags $(PACKAGES))
 CFLAGS ?= -O2

@@ -207,7 +207,7 @@ static void card_text(Renderer *r, cairo_t *cr, const char *text, int x, int cen
 }
 
 void renderer_drag_card(Renderer *r, cairo_surface_t *target, const char *name, int icon,
-                        cui_color tint, cui_bitmap thumbnail, guint count)
+                        cui_color tint, cui_bitmap thumbnail, guint count, gboolean copy)
 {
     cairo_t *cr = cairo_create(target);
     source(cr, r->colors[BG]);
@@ -247,7 +247,14 @@ void renderer_drag_card(Renderer *r, cairo_surface_t *target, const char *name, 
         label_width = x - 56;
     }
     g_autofree char *short_name = renderer_ellipsize(r, name, 13, FALSE, label_width);
-    card_text(r, cr, short_name, 50, 25, 13, r->colors[MUTED], FALSE);
+    card_text(r, cr, short_name, 50, 16, 13, r->colors[MUTED], FALSE);
+    cui_color action_color = r->colors[copy ? ACCENT : TEXT];
+    cui_bitmap action_icon = icon_bitmap(r, copy ? I_DOCUMENT_DUPLICATE : I_ARROW_DOWN_TRAY, 14);
+    if (action_icon.pixels) {
+        source(cr, action_color);
+        cairo_mask_surface(cr, pixels(r, action_icon, TRUE), 50, 27);
+    }
+    card_text(r, cr, copy ? "Copy" : "Move", 69, 34, 11, action_color, TRUE);
     cairo_destroy(cr);
     cairo_surface_flush(target);
 }

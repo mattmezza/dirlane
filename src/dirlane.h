@@ -256,7 +256,7 @@ void host_paste(Host *);
 void host_text_paste(Host *);
 void host_raise(Host *);
 char *host_parent_id(Host *);
-void host_drag(Host *, const GPtrArray *, const Entry *, int, int);
+void host_drag(Host *, const GPtrArray *, const Entry *, int, int, unsigned);
 void host_drag_cancel(Host *);
 
 int portal_serve(gboolean);

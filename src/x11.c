@@ -69,6 +69,7 @@ struct Host {
     App *app;
     Display *dpy;
     Window root, window, parent, drag_target, drag_peer, drag_preview, drop_source;
+    Pixmap drag_cards[2];
     int screen, width, height, cursor;
     Atom a[ATOM_COUNT];
     Cursor cursors[3];
@@ -82,6 +83,7 @@ struct Host {
     GPtrArray *drag_paths;
     char *drop_to;
     DragPosition drag_position, drag_sent;
+    Atom drag_accepted;
     Incoming receive;
     Ipc ipc;
     guint events, ipc_source, ticker, sigterm, sigint;
@@ -89,7 +91,7 @@ struct Host {
     gint64 drag_expires, drag_retry_at, drop_expires, frame_at, next_ipc_attempt;
     int drop_x, drop_y;
     gboolean drop_ok, drop_move, drag_ok, drag_pending, drag_dropped, inside, mapped, text_paste, ipc_enabled;
-    gboolean drag_retried;
+    gboolean drag_retried, drag_copy_requested, drag_copy_fallback, drag_preview_copy;
 };
 
 static void redraw(Host *);
@@ -520,6 +522,21 @@ static void preview_position(Host *h, int xr, int yr, int *x, int *y)
     *y=preview_offset(yr,DRAG_CARD_HEIGHT+extra,DisplayHeight(h->dpy,h->screen),18);
 }
 
+static void preview_action(Host *h)
+{
+    Atom action=h->drag_accepted?h->drag_accepted:h->drag_position.action;
+    gboolean copy=action==h->a[COPY_ACTION];
+    if (!h->drag_preview || copy==h->drag_preview_copy) return;
+    h->drag_preview_copy=copy;
+    XSetWindowBackgroundPixmap(h->dpy,h->drag_preview,h->drag_cards[copy]);
+    XClearWindow(h->dpy,h->drag_preview);
+}
+
+static gboolean drag_copy_modifier(unsigned state)
+{
+    return (state&(Mod1Mask|ControlMask))!=0;
+}
+
 static void drag_motion(Host *h, int xr, int yr, unsigned state)
 {
     if (h->drag_preview) {
@@ -541,9 +558,14 @@ static void drag_motion(Host *h, int xr, int yr, unsigned state)
         h->drag_pending=h->drag_ok=FALSE;
         drag_send(h,h->a[ENTER],(long)version<<24,h->a[URI],0,0);
     }
-    gboolean dirlane=target==h->window || (target && window_property(h,target,h->a[DIRLANE_WINDOW],XA_CARDINAL));
-    gboolean move=!(state&ControlMask) && (dirlane || (state&ShiftMask));
-    h->drag_position=(DragPosition){xr,yr,h->a[move?MOVE_ACTION:COPY_ACTION]};
+    gboolean copy=drag_copy_modifier(state);
+    gboolean action_changed=copy!=h->drag_copy_requested;
+    if (!same || action_changed) h->drag_accepted=None;
+    if (!same || action_changed || xr!=h->drag_position.x || yr!=h->drag_position.y)
+        h->drag_copy_fallback=FALSE;
+    h->drag_copy_requested=copy;
+    h->drag_position=(DragPosition){xr,yr,h->a[copy||h->drag_copy_fallback?COPY_ACTION:MOVE_ACTION]};
+    preview_action(h);
     if (target==h->window) {
         int x,y;
         Window child;
@@ -552,22 +574,24 @@ static void drag_motion(Host *h, int xr, int yr, unsigned state)
     } else drag_position(h,FALSE);
 }
 
-static void preview_create(Host *h, const Entry *entry, guint count, int x, int y)
+static void preview_create(Host *h, const Entry *entry, guint count, int x, int y, gboolean copy)
 {
     int layers=MIN(DRAG_STACK_DEPTH,count-1);
     int w=DRAG_CARD_WIDTH+layers*DRAG_STACK_OFFSET,hgt=DRAG_CARD_HEIGHT+layers*DRAG_STACK_OFFSET;
     Visual *visual=DefaultVisual(h->dpy,h->screen);
     int depth=DefaultDepth(h->dpy,h->screen);
-    Pixmap pixmap=XCreatePixmap(h->dpy,h->root,w,hgt,depth);
-    cairo_surface_t *surface=cairo_xlib_surface_create(h->dpy,pixmap,visual,w,hgt);
-    ui_drag_preview(h->app->ui,surface,entry,count);
-    cairo_surface_destroy(surface);
-    XSetWindowAttributes attrs={.override_redirect=True,.background_pixmap=pixmap,.save_under=True};
+    for (int i=0;i<2;++i) {
+        h->drag_cards[i]=XCreatePixmap(h->dpy,h->root,w,hgt,depth);
+        cairo_surface_t *surface=cairo_xlib_surface_create(h->dpy,h->drag_cards[i],visual,w,hgt);
+        ui_drag_preview(h->app->ui,surface,entry,count,i==1);
+        cairo_surface_destroy(surface);
+    }
+    h->drag_preview_copy=copy;
+    XSetWindowAttributes attrs={.override_redirect=True,.background_pixmap=h->drag_cards[copy],.save_under=True};
     int px,py;
     preview_position(h,x,y,&px,&py);
     h->drag_preview=XCreateWindow(h->dpy,h->root,px,py,w,hgt,0,depth,InputOutput,
                                   visual,CWOverrideRedirect|CWBackPixmap|CWSaveUnder,&attrs);
-    XFreePixmap(h->dpy,pixmap);
     XStoreName(h->dpy,h->drag_preview,"Dirlane drag preview");
     int major,minor;
     if (XShapeQueryVersion(h->dpy,&major,&minor)) {
@@ -591,9 +615,10 @@ static void preview_destroy(Host *h)
     if (!h->drag_preview) return;
     XDestroyWindow(h->dpy,h->drag_preview);
     h->drag_preview=None;
+    for (int i=0;i<2;++i) XFreePixmap(h->dpy,h->drag_cards[i]);
 }
 
-void host_drag(Host *h, const GPtrArray *paths, const Entry *entry, int x, int y)
+void host_drag(Host *h, const GPtrArray *paths, const Entry *entry, int x, int y, unsigned state)
 {
     if (!h || !paths->len) return;
     if (h->drag_data) {ui_drag_ended(h->app->ui);return;}
@@ -610,7 +635,7 @@ void host_drag(Host *h, const GPtrArray *paths, const Entry *entry, int x, int y
     int xr,yr;
     Window child;
     XTranslateCoordinates(h->dpy,h->window,h->root,x,y,&xr,&yr,&child);
-    preview_create(h,entry,paths->len,xr,yr);
+    preview_create(h,entry,paths->len,xr,yr,drag_copy_modifier(state));
 }
 
 void host_drag_cancel(Host *h)
@@ -628,6 +653,8 @@ void host_drag_cancel(Host *h)
     g_clear_pointer(&h->drag_data,g_bytes_unref);
     g_clear_pointer(&h->drag_paths,g_ptr_array_unref);
     h->drag_dropped=h->drag_pending=h->drag_ok=FALSE;
+    h->drag_accepted=None;
+    h->drag_copy_fallback=FALSE;
     h->drag_retry_at=0;
     h->drag_release_time=CurrentTime;
     ui_drop_leave(h->app->ui);
@@ -693,12 +720,24 @@ static void client_event(Host *h, XClientMessageEvent *e)
         h->drop_x=h->drop_y=-1;
     } else if (type==h->a[STATUS] && h->drag_pending &&
                ((Window)e->data.l[0]==h->drag_target || (Window)e->data.l[0]==h->drag_peer)) {
+        Atom action=e->data.l[4];
         h->drag_pending=FALSE;
-        h->drag_ok=e->data.l[1]&1;
+        h->drag_ok=(e->data.l[1]&1) && !(h->drag_sent.action==h->a[COPY_ACTION] && action==h->a[MOVE_ACTION]);
         drag_position(h,FALSE);
-        /* Chromium can decline the first position before its page's drag handlers have replied. */
-        if (!h->drag_pending && !h->drag_ok && !h->drag_retried)
-            h->drag_retry_at=g_get_monotonic_time()+120000;
+        if (!h->drag_pending) {
+            if (h->drag_ok) {
+                h->drag_accepted=action;
+                preview_action(h);
+            } else if (!h->drag_retried) {
+                /* Chromium can decline the first position while its page handles the drag. */
+                h->drag_retry_at=g_get_monotonic_time()+120000;
+            } else if (h->drag_sent.action==h->a[MOVE_ACTION]) {
+                /* Some copy-only targets refuse Move instead of replying with Copy. */
+                h->drag_copy_fallback=TRUE;
+                h->drag_position.action=h->a[COPY_ACTION];
+                drag_position(h,FALSE);
+            }
+        }
         drag_finish_release(h);
     } else if (type==h->a[FINISHED] && h->drag_dropped &&
                ((Window)e->data.l[0]==h->drag_target || (Window)e->data.l[0]==h->drag_peer)) {

@@ -546,14 +546,30 @@ def test_listing_and_drag(home):
         "keyup", "Control_L")
     wait_file(target / "copy.txt")
     assert (source / "copy.txt").exists()
+    (target / "copy.txt").unlink()
+    run("xdotool", "mousemove", "--window", first, "45", "132", "mousedown", "1",
+        "mousemove", "--window", second, "80", "180", "keydown", "Alt_L", "mouseup", "1",
+        "keyup", "Alt_L")
+    wait_file(target / "copy.txt")
+    assert (source / "copy.txt").read_text() == (target / "copy.txt").read_text()
+
     run("xdotool", "windowfocus", first, "mousemove", "--window", first, "45", "132", "mousedown", "1",
         "mousemove", "--window", first, "45", "102")
     window("Dirlane drag preview")
     run("xdotool", "key", "Escape", "mouseup", "1")
     assert (source / "copy.txt").exists() and not (folder / "copy.txt").exists()
-    drag(first, (45, 132), (45, 102))
+
+    run("xdotool", "mousemove", "--window", first, "45", "132", "mousedown", "1",
+        "mousemove", "--window", first, "45", "102", "keydown", "Alt_L", "mouseup", "1",
+        "keyup", "Alt_L")
     wait_file(folder / "copy.txt")
-    assert not (source / "copy.txt").exists()
+    assert (source / "copy.txt").read_text() == (folder / "copy.txt").read_text()
+    (folder / "copy.txt").unlink()
+    run("xdotool", "mousemove", "--window", first, "45", "132", "mousedown", "1",
+        "mousemove", "--window", first, "45", "102", "keydown", "Alt_L", "keyup", "Alt_L",
+        "mouseup", "1")
+    wait_file(folder / "copy.txt")
+    wait_for(lambda: not (source / "copy.txt").exists(), "Release Alt to move the file")
     key(second, "ctrl+w")
     assert b.wait(timeout=5) == 0
     ctl("quit")

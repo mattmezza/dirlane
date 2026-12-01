@@ -12,7 +12,7 @@ The installer verifies the release checksum and installs the executable to `~/.l
 curl -fsSL https://raw.githubusercontent.com/mattmezza/dirlane/main/install.sh | sh
 ```
 
-Pass `-s -- v0.3.0` after `sh` to install a specific release. Set `DIRLANE_INSTALL_DIR` to choose an alternate binary directory. Releases include statically linked x86-64 and AArch64 binaries.
+Pass `-s -- v0.3.1` after `sh` to install a specific release. Set `DIRLANE_INSTALL_DIR` to choose an alternate binary directory. Releases include statically linked x86-64 and AArch64 binaries.
 
 For a source build, install a C compiler, Make, pkg-config, and the development packages for X11, Xext, Cairo with Xlib, Pango, Fontconfig, GLib/GIO, libarchive, and libwebp. The Makefile uses the vendored CUI revision.
 
@@ -45,7 +45,7 @@ Drag either sidebar divider to resize it. The inspector opens automatically for 
 | **Delete** or **Backspace**, **Ctrl+Z** | Move selected items to Trash, or undo the last Trash move or bulk rename. |
 | **Shift+Enter**, **Ctrl+Shift+N** | Rename the selection, or create and name a folder in place. |
 
-Drag files onto a folder or into another Dirlane window to move them. Hold **Ctrl** to copy. You can also drag local files into or out of apps that support X11 file drops. For outgoing drops to another app, Dirlane requests a copy by default, or a move while you hold **Shift**. A muted preview follows the grabbing cursor and shows a count for multi-file drags. Hover over a folder to open it while dragging. Set `drag-hover-ms` in `[navigation]` to change the 1500 ms delay, or set it to `0` to disable hover opening.
+Drag files onto a folder or into another Dirlane window to move them. Hold **Alt** at drop time to copy. **Ctrl** also copies. The drag preview updates as you press or release the modifier, and shows a count for multi-file drags. You can also drag local files into or out of apps that support X11 file drops. Dirlane requests a move by default when dragging out, and can fall back to a copy for apps that only accept copies. Hover over a folder to open it while dragging. Set `drag-hover-ms` in `[navigation]` to change the 1500 ms delay, or set it to `0` to disable hover opening.
 
 Drag a folder onto Favorites to pin it. Drag a favorite up or down to reorder it. Right-click a favorite for its options. Trash is always pinned. Right-click a ZIP, TAR, TAR.GZ, or GZ file to extract it here or choose a destination. Right-click an empty part of the file listing for **Sort by…**. The **Copy path** menu item is available for a single selection. Cut and copy work across apps using the X11 clipboard.
 
@@ -99,6 +99,6 @@ The INI supplies the starting layout for every folder. Dirlane remembers each fo
 
 Run `make check` with Xvfb, xdotool, xclip, D-Bus, and Python 3 installed. It exercises the X11 window, file operations, script picker, and FileChooser backend. The model and CUI renderer are separate from the X11 window and selection protocols so a Wayland host can reuse them.
 
-`make release name=v0.3.0` creates a draft for the pushed commit and dispatches the release workflow. GitHub Actions builds and tests each static executable before attaching it, its checksum, the installer bundle, and the relinking materials, then publishes the release.
+`make release name=v0.3.1` creates a draft for the pushed commit and dispatches the release workflow. GitHub Actions builds and tests each static executable before attaching it, its checksum, the installer bundle, and the relinking materials, then publishes the release.
 
 [MIT](LICENSE).

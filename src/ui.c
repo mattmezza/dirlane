@@ -1904,7 +1904,7 @@ void ui_motion(Ui *u, int x, int y, unsigned mods)
         if (selection->len) {
             u->dragging=u->pointer_drag=TRUE;
             g_clear_pointer(&u->last_click,g_free);
-            host_drag(a->host,selection,entry,x,y);
+            host_drag(a->host,selection,entry,x,y,mods);
         }
         g_ptr_array_unref(selection);
     }
@@ -2091,12 +2091,12 @@ gboolean ui_drop(Ui *u,GPtrArray *paths,const char *dest,gboolean move)
     return ok;
 }
 
-void ui_drag_preview(Ui *u,cairo_surface_t *surface,const Entry *entry,guint count)
+void ui_drag_preview(Ui *u,cairo_surface_t *surface,const Entry *entry,guint count,gboolean copy)
 {
     int id=entry_icon(entry);
     Thumbnail *th=u->app->thumbs?preview(u,entry):NULL;
     cui_bitmap image=th?(cui_bitmap){th->pixels,th->width,th->height,(size_t)th->width*4,1}:(cui_bitmap){0};
-    renderer_drag_card(&u->r,surface,entry->label,id,icon_color(u,id),image,count);
+    renderer_drag_card(&u->r,surface,entry->label,id,icon_color(u,id),image,count,copy);
 }
 
 gboolean ui_menu_active(Ui *u) {return u->menu->len>0;}

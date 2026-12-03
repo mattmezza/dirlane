@@ -7,9 +7,15 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <glib/gstdio.h>
+#include <limits.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <unistd.h>
+
+#ifndef RENAME_NOREPLACE
+#define RENAME_NOREPLACE 1
+#endif
 
 static gboolean io_error(GError **error, const char *path)
 {
@@ -530,6 +536,190 @@ static gboolean extract(Job *job, const char *path, GError **error)
     return ok;
 }
 
+static gboolean zip_error(struct archive *zip, GError **error)
+{
+    const char *message = archive_error_string(zip);
+    g_autofree char *text = g_utf8_make_valid(message ? message : "Could not write the ZIP archive.", -1);
+    g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_FAILED, text);
+    return FALSE;
+}
+
+static gboolean zip_payload(Job *job, struct archive *zip, int fd, off_t left,
+                            const char *member, GError **error)
+{
+    unsigned char block[65536];
+    while (left > 0) {
+        if (g_cancellable_set_error_if_cancelled(job->cancel, error)) return FALSE;
+        ssize_t n = read(fd, block, MIN(left, (off_t)sizeof block));
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return io_error(error, member);
+        if (!n) {
+            g_autofree char *name = display_name(member);
+            g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "%s changed while being zipped.", name);
+            return FALSE;
+        }
+        if (archive_write_data(zip, block, n) != n) return zip_error(zip, error);
+        g_mutex_lock(&job->lock);
+        job->bytes += n;
+        g_mutex_unlock(&job->lock);
+        left -= n;
+    }
+    return TRUE;
+}
+
+static gboolean zip_entry(Job *job, struct archive *zip, int parent, const char *name,
+                          const char *member, GError **error);
+
+static gboolean zip_children(Job *job, struct archive *zip, int fd, const char *member, GError **error)
+{
+    DIR *dir = fdopendir(fd);
+    if (!dir) {
+        io_error(error, member);
+        close(fd);
+        return FALSE;
+    }
+    gboolean ok = TRUE;
+    while (ok) {
+        errno = 0;
+        struct dirent *child = readdir(dir);
+        if (!child) {
+            if (errno) ok = io_error(error, member);
+            break;
+        }
+        if (!strcmp(child->d_name, ".") || !strcmp(child->d_name, "..")) continue;
+        g_autofree char *path = g_build_filename(member, child->d_name, NULL);
+        ok = zip_entry(job, zip, fd, child->d_name, path, error);
+    }
+    closedir(dir);
+    return ok;
+}
+
+static gboolean zip_entry(Job *job, struct archive *zip, int parent, const char *name,
+                          const char *member, GError **error)
+{
+    if (g_cancellable_set_error_if_cancelled(job->cancel, error)) return FALSE;
+    struct stat st;
+    if (fstatat(parent, name, &st, AT_SYMLINK_NOFOLLOW)) return io_error(error, member);
+    gboolean directory = S_ISDIR(st.st_mode), regular = S_ISREG(st.st_mode);
+    if (strchr(member, '\\') || (g_ascii_isalpha(member[0]) && member[1] == ':') ||
+        strlen(member) + directory > UINT16_MAX || (!directory && !regular && !S_ISLNK(st.st_mode))) {
+        g_autofree char *label = display_name(member);
+        g_set_error(error, G_IO_ERROR, G_IO_ERROR_NOT_SUPPORTED, "%s cannot be added to a ZIP archive.", label);
+        return FALSE;
+    }
+    int fd = -1;
+    char link[PATH_MAX + 1];
+    if (directory || regular) {
+        fd = openat(parent, name, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | (directory ? O_DIRECTORY : O_NONBLOCK));
+        if (fd < 0) return io_error(error, member);
+        struct stat opened;
+        if (fstat(fd, &opened) || !same_file(&st, &opened)) {
+            close(fd);
+            g_autofree char *label = display_name(member);
+            g_set_error(error, G_IO_ERROR, G_IO_ERROR_FAILED, "%s changed before it could be zipped.", label);
+            return FALSE;
+        }
+        st = opened;
+    } else {
+        ssize_t n = readlinkat(parent, name, link, sizeof link - 1);
+        if (n < 0) return io_error(error, member);
+        link[n] = '\0';
+    }
+    struct archive_entry *entry = archive_entry_new();
+    archive_entry_copy_stat(entry, &st);
+    archive_entry_set_pathname(entry, member);
+    archive_entry_set_size(entry, regular ? st.st_size : 0);
+    if (fd < 0) archive_entry_set_symlink(entry, link);
+    gboolean ok = archive_write_header(zip, entry) == ARCHIVE_OK || zip_error(zip, error);
+    archive_entry_free(entry);
+    if (ok && regular) ok = zip_payload(job, zip, fd, st.st_size, member, error);
+    if (ok && archive_write_finish_entry(zip) != ARCHIVE_OK) ok = zip_error(zip, error);
+    if (ok && directory) return zip_children(job, zip, fd, member, error);
+    if (fd >= 0) close(fd);
+    return ok;
+}
+
+static char *zip_directory(GPtrArray *paths)
+{
+    char *directory = g_path_get_dirname(paths->pdata[0]);
+    for (guint i = 1; i < paths->len; ++i) {
+        const char *path = paths->pdata[i];
+        while (strcmp(directory, "/") && (!g_str_has_prefix(path, directory) || path[strlen(directory)] != '/')) {
+            char *parent = g_path_get_dirname(directory);
+            g_free(directory);
+            directory = parent;
+        }
+    }
+    return directory;
+}
+
+static gboolean zip_selected_parent(GHashTable *selected, const char *name)
+{
+    g_autofree char *parent = g_strdup(name);
+    for (char *slash; (slash = strrchr(parent, '/'));) {
+        *slash = '\0';
+        if (g_hash_table_contains(selected, parent)) return TRUE;
+    }
+    return FALSE;
+}
+
+static void job_current(Job *job, const char *path)
+{
+    g_mutex_lock(&job->lock);
+    g_free(job->current);
+    job->current = g_filename_display_basename(path);
+    g_mutex_unlock(&job->lock);
+}
+
+static gboolean zip_selection(Job *job, GError **error)
+{
+    g_autofree char *directory = zip_directory(job->paths);
+    g_autofree char *stage = stage_dir(directory, error);
+    if (!stage) return FALSE;
+    g_autofree char *staged = g_build_filename(stage, "Archive.zip", NULL);
+    g_autofree char *wanted = g_build_filename(directory, "Archive.zip", NULL);
+    g_autofree char *target = g_strdup(wanted);
+    int root = open(directory, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    gboolean ok = root >= 0 || io_error(error, directory);
+    int output = ok ? g_open(staged, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0666) : -1;
+    if (ok && output < 0) ok = io_error(error, staged);
+    struct archive *zip = archive_write_new();
+    if (ok && (archive_write_set_format_zip(zip) != ARCHIVE_OK ||
+               archive_write_open_fd(zip, output) != ARCHIVE_OK)) ok = zip_error(zip, error);
+    gsize offset = strlen(directory) + (directory[1] != '\0');
+    g_autoptr(GHashTable) selected = g_hash_table_new(g_str_hash, g_str_equal);
+    for (guint i = 0; i < job->paths->len; ++i)
+        g_hash_table_add(selected, (char *)job->paths->pdata[i] + offset);
+    for (guint i = 0; ok && i < job->paths->len; ++i) {
+        const char *member = (const char *)job->paths->pdata[i] + offset;
+        if (zip_selected_parent(selected, member)) continue;
+        job_current(job, member);
+        ok = zip_entry(job, zip, root, member, member, error);
+    }
+    if (root >= 0) close(root);
+    if (ok) ok = archive_write_close(zip) == ARCHIVE_OK || zip_error(zip, error);
+    else archive_write_fail(zip);
+    archive_write_free(zip);
+    if (output >= 0 && close(output) && ok) ok = io_error(error, staged);
+
+    while (ok) {
+        if (g_cancellable_set_error_if_cancelled(job->cancel, error)) { ok = FALSE; break; }
+        if (syscall(SYS_renameat2, AT_FDCWD, staged, AT_FDCWD, target, RENAME_NOREPLACE) == 0) {
+            job_current(job, target);
+            break;
+        }
+        if (errno != EEXIST) { ok = io_error(error, target); break; }
+        g_free(target);
+        target = unique_destination(wanted);
+        if (!target) {
+            g_set_error_literal(error, G_IO_ERROR, G_IO_ERROR_EXISTS, "No free name for the ZIP archive.");
+            ok = FALSE;
+        }
+    }
+    delete_tree(stage, NULL);
+    return ok;
+}
+
 Rename *rename_new(const char *path, const char *name)
 {
     Rename *r = g_new0(Rename, 1);
@@ -664,6 +854,8 @@ static gboolean process(Job *job, guint i, const char *path, GError **error)
     }
     case EXTRACT:
         return extract(job, path, error);
+    case ZIP:
+        return zip_selection(job, error);
     case PURGE:
         return purge(job, i, path, error);
     case RESTORE: {
@@ -725,14 +917,12 @@ static void job_worker(GTask *task, gpointer source, gpointer data, GCancellable
 {
     (void)source;
     Job *job = data;
-    guint count = job->kind == BULK_RENAME ? 1 : job->paths->len;
+    gboolean batch = job->kind == BULK_RENAME || job->kind == ZIP;
+    guint count = batch ? 1 : job->paths->len;
     GArray *removed = g_array_new(FALSE, FALSE, sizeof(Removed));
     for (guint i = 0; i < count && !g_cancellable_is_cancelled(cancel); ++i) {
-        const char *path = job->kind == BULK_RENAME ? "" : job->paths->pdata[i];
-        g_mutex_lock(&job->lock);
-        g_free(job->current);
-        job->current = g_filename_display_basename(path);
-        g_mutex_unlock(&job->lock);
+        const char *path = batch ? "" : job->paths->pdata[i];
+        if (job->kind != ZIP) job_current(job, path);
         GError *error = NULL;
         struct stat previous;
         gboolean was_here = job->kind == REMOVE && g_lstat(path, &previous) == 0;
@@ -752,7 +942,7 @@ static void job_worker(GTask *task, gpointer source, gpointer data, GCancellable
     }
     find_undo_records(job, removed);
     g_array_unref(removed);
-    g_task_return_boolean(task, !g_cancellable_is_cancelled(cancel));
+    g_task_return_boolean(task, (job->kind == ZIP && job->done) || !g_cancellable_is_cancelled(cancel));
 }
 
 static void job_done(GObject *source, GAsyncResult *result, gpointer data)
@@ -767,6 +957,7 @@ static void job_done(GObject *source, GAsyncResult *result, gpointer data)
     else {
         static const char *const labels[] = {"Copied", "Moved", "Moved to Trash", "Restored", "Extracted", "Renamed", "Permanently deleted"};
         if (job->kind == BULK_RENAME) model_notice(app, "%u items renamed", job->rename->len);
+        else if (job->kind == ZIP) model_notice(app, "Created %s", job->current);
         else model_notice(app, "%s · %u %s", labels[job->kind], job->done, job->done == 1 ? "item" : "items");
     }
     if (job->done && (job->kind == REMOVE || job->kind == BULK_RENAME)) {

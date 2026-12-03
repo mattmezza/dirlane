@@ -395,6 +395,14 @@ void app_archive(App *app, const char *target, GPtrArray *paths)
     else g_ptr_array_unref(paths);
 }
 
+void app_zip(App *app)
+{
+    if (app->pick.mode != BROWSE || !browsing(app)) return;
+    GPtrArray *paths = model_selection(app);
+    if (paths->len >= 2) job_start(app, job_new(ZIP, NULL, paths, KEEP_BOTH));
+    else g_ptr_array_unref(paths);
+}
+
 typedef struct {
     App *app;
     GPtrArray *paths;

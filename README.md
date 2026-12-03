@@ -12,7 +12,7 @@ The installer verifies the release checksum and installs the executable to `~/.l
 curl -fsSL https://raw.githubusercontent.com/mattmezza/dirlane/main/install.sh | sh
 ```
 
-Pass `-s -- v0.3.1` after `sh` to install a specific release. Set `DIRLANE_INSTALL_DIR` to choose an alternate binary directory. Releases include statically linked x86-64 and AArch64 binaries.
+Pass `-s -- v0.3.2` after `sh` to install a specific release. Set `DIRLANE_INSTALL_DIR` to choose an alternate binary directory. Releases include statically linked x86-64 and AArch64 binaries.
 
 For a source build, install a C compiler, Make, pkg-config, and the development packages for X11, Xext, Cairo with Xlib, Pango, Fontconfig, GLib/GIO, libarchive, and libwebp. The Makefile uses the vendored CUI revision.
 
@@ -48,6 +48,8 @@ Drag either sidebar divider to resize it. The inspector opens automatically for 
 Drag files onto a folder or into another Dirlane window to move them. Hold **Alt** at drop time to copy. **Ctrl** also copies. The drag preview updates as you press or release the modifier, and shows a count for multi-file drags. You can also drag local files into or out of apps that support X11 file drops. Dirlane requests a move by default when dragging out, and can fall back to a copy for apps that only accept copies. Hover over a folder to open it while dragging. Set `drag-hover-ms` in `[navigation]` to change the 1500 ms delay, or set it to `0` to disable hover opening.
 
 Drag a folder onto Favorites to pin it. Drag a favorite up or down to reorder it. Right-click a favorite for its options. Trash is always pinned. Right-click a ZIP, TAR, TAR.GZ, or GZ file to extract it here or choose a destination. Right-click an empty part of the file listing for **Sort by…**. The **Copy path** menu item is available for a single selection. Cut and copy work across apps using the X11 clipboard.
+
+Select two or more files or folders, right-click, and choose **Zip** to create `Archive.zip` in their closest shared folder. If that name is taken, Dirlane uses `Archive (2).zip` or the next available number.
 
 The status bar shows the count and size of visible items or the current selection, plus free space. Folder totals use files directly in the listing. In Trash, use **Restore** to put items back, **Delete permanently…** for the selection, or **Empty Trash…** for all items, including ones hidden by a filter. Permanent deletion asks for confirmation.
 

@@ -27,7 +27,7 @@ typedef struct {
 
 typedef enum {
     MENU_ACTION, MENU_OPEN, MENU_WITH, MENU_APP, MENU_OTHER_APPS, MENU_ADD_FAVORITE,
-    MENU_REMOVE_FAVORITE, MENU_RENAME_FAVORITE, MENU_HERE, MENU_EXTRACT_TO, MENU_RESTORE, MENU_UNMOUNT,
+    MENU_REMOVE_FAVORITE, MENU_RENAME_FAVORITE, MENU_ZIP, MENU_HERE, MENU_EXTRACT_TO, MENU_RESTORE, MENU_UNMOUNT,
     MENU_SORT_BY, MENU_SORT_DIRECTION, MENU_CHOOSE_FILTER, MENU_CHOOSE_CHOICE, MENU_DELETE_TRASH, MENU_AUTO_INSPECTOR
 } MenuKind;
 
@@ -1037,7 +1037,7 @@ static void operation_notice(Ui *u, int bottom)
     if (a->job) {
         Job *job=a->job;
         g_mutex_lock(&job->lock);
-        unsigned total=job->kind==BULK_RENAME?1:job->paths->len;
+        unsigned total=job->kind==BULK_RENAME||job->kind==ZIP?1:job->paths->len;
         unsigned done=job->done+job->failed;
         char *amount=format_size(&a->config,job->bytes);
         char *note=g_strdup_printf("%u / %u  ·  %s  ·  %s",done,total,amount,job->current?job->current:"Preparing…");
@@ -1248,9 +1248,12 @@ static void context(Ui *u, Hit *item, int x, int y)
         }
         if (single) menu_add(u,MENU_ACTION,"Copy path",I_LINK,ACT_COPY_PATH,FALSE);
         if (single && e->directory) menu_add(u,MENU_ADD_FAVORITE,"Add to favorites",I_STAR,-1,FALSE);
-        if (a->pick.mode==BROWSE && selection_is_archives(a)) {
-            menu_add(u,MENU_HERE,"Extract here",I_ARCHIVE_BOX,0,FALSE);
-            menu_add(u,MENU_EXTRACT_TO,"Extract in folder…",I_FOLDER_OPEN,0,FALSE);
+        if (a->pick.mode==BROWSE) {
+            if (!single) menu_add(u,MENU_ZIP,"Zip",I_ARCHIVE_BOX_ARROW_DOWN,0,FALSE);
+            if (selection_is_archives(a)) {
+                menu_add(u,MENU_HERE,"Extract here",I_ARCHIVE_BOX,0,FALSE);
+                menu_add(u,MENU_EXTRACT_TO,"Extract in folder…",I_FOLDER_OPEN,0,FALSE);
+            }
         }
         if (single) menu_add(u,MENU_ACTION,"Inspector",I_INFORMATION_CIRCLE,ACT_INFO,app_show_inspector(a));
         if (a->pick.mode==BROWSE) menu_add(u,MENU_ACTION,"Trash",I_TRASH,ACT_TRASH,FALSE);
@@ -1552,6 +1555,7 @@ static void menu_click(Ui *u, int index)
             if (!strcmp(p->path,item->key)) { app_field(a,FAVORITE_NAME,p->label,p->path); break; }
         }
         break;
+    case MENU_ZIP: app_zip(a); break;
     case MENU_HERE: app_archive(a,a->location,model_selection(a)); break;
     case MENU_EXTRACT_TO: app_extract_to(a); break;
     case MENU_RESTORE: app_restore(a,model_selection(a)); break;

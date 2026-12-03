@@ -23,6 +23,7 @@ enum {
     I_FILM,
     I_MUSICAL_NOTE,
     I_ARCHIVE_BOX,
+    I_ARCHIVE_BOX_ARROW_DOWN,
     I_COMPUTER_DESKTOP,
     I_FOLDER_OPEN,
     I_LINK,
@@ -147,6 +148,10 @@ static const char *const icon_svg[ICON_TOTAL] = {
     [I_ARCHIVE_BOX] =
         "<svg xmlns=\"http://www.w3.org/2000/svg\" fill=\"none\" viewBox=\"0 0 24 24\" stroke-width=\"1.5\" stroke=\"#ffffff\" aria-hidden=\"true\" data-slot=\"icon\">"
         "<path stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\"m20.25 7.5-.625 10.632a2.25 2.25 0 0 1-2.247 2.118H6.622a2.25 2.25 0 0 1-2.247-2.118L3.75 7.5M10 11.25h4M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125Z\"/>"
+        "</svg>",
+    [I_ARCHIVE_BOX_ARROW_DOWN] =
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" fill=\"none\" viewBox=\"0 0 24 24\" stroke-width=\"1.5\" stroke=\"#ffffff\" aria-hidden=\"true\" data-slot=\"icon\">"
+        "<path stroke-linecap=\"round\" stroke-linejoin=\"round\" d=\"m20.25 7.5-.625 10.632a2.25 2.25 0 0 1-2.247 2.118H6.622a2.25 2.25 0 0 1-2.247-2.118L3.75 7.5m8.25 3v6.75m0 0-3-3m3 3 3-3M3.375 7.5h17.25c.621 0 1.125-.504 1.125-1.125v-1.5c0-.621-.504-1.125-1.125-1.125H3.375c-.621 0-1.125.504-1.125 1.125v1.5c0 .621.504 1.125 1.125 1.125Z\"/>"
         "</svg>",
     [I_COMPUTER_DESKTOP] =
         "<svg xmlns=\"http://www.w3.org/2000/svg\" fill=\"none\" viewBox=\"0 0 24 24\" stroke-width=\"1.5\" stroke=\"#ffffff\" aria-hidden=\"true\" data-slot=\"icon\">"

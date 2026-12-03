@@ -3,7 +3,7 @@ PREFIX ?= /usr/local
 BINDIR ?= $(PREFIX)/bin
 DATADIR ?= $(PREFIX)/share
 PKG_CONFIG ?= pkg-config
-VERSION ?= 0.3.1
+VERSION ?= 0.3.2
 BUILD ?= build
 
 PACKAGES = x11 xext cairo-xlib pangocairo fontconfig gio-unix-2.0 libarchive libwebp

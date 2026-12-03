@@ -5,6 +5,7 @@ import gzip
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess as sp
 import sys
 import tempfile
@@ -190,7 +191,7 @@ def test_explorer(home):
     ctl("select", "report.txt", "two.txt")
     assert status()["selectedBytes"] == 5 and not status()["inspector"]
     click(win, 300, report_y, 3)
-    key(win, *["Down"] * 5, "Return")  # Wraps to Bulk rename when Copy path is absent.
+    key(win, "Down", "Return")  # Bulk rename is the first action for multiple items.
     click(win, 120, 247)
     typing(win, "draft-")
     wait_for(lambda: planned_names() == ["draft-01-report.txt", "draft-02-two.txt"], "Live prefix preview")
@@ -288,6 +289,62 @@ def test_explorer(home):
     assert not (home / "bad-escape.txt").exists()
     ctl("favorite", str(home / "Handoff"), "Staging")
     assert any(p["name"] == "Staging" for p in json.loads(ctl("favorites")))
+    ctl("quit")
+    assert app.wait(timeout=5) == 0
+
+
+def test_zip(root):
+    folder = root / "Folder"
+    (folder / "Empty").mkdir(parents=True)
+    hidden = folder / ".inside"
+    hidden.write_bytes(b"nested file")
+    (folder / "link").symlink_to(hidden.name)
+    notes = root / "notes.txt"
+    notes.write_bytes(b"notes\n" * 20000)
+    resume = root / "résumé.txt"
+    resume.write_bytes(b"resume")
+    config = root / ".test.ini"
+    config.write_text("[window]\nsidebar=false\nauto-inspector=false\n")
+    app = start(BIN, "--config", config, root)
+    win = window("Dirlane")
+    wait_for(lambda: len(rows()) == 3, "Zip fixtures visible")
+
+    def zip_from_menu(row):
+        y = 103 + 30 * next(i for i, item in enumerate(rows()) if item["path"] == str(row))
+        click(win, 70, y, 3)
+        key(win, "Up", "Up", "Return")  # Zip sits above Trash for this selection.
+
+    ctl("select", str(notes), str(resume))
+    zip_from_menu(notes)
+    first = root / "Archive.zip"
+    wait_for(lambda: status()["notice"] == "Created Archive.zip", "Zip from the context menu")
+    with zipfile.ZipFile(first) as archive:
+        assert set(archive.namelist()) == {notes.name, resume.name}
+        assert archive.testzip() is None and archive.read(notes.name) == notes.read_bytes()
+        assert archive.read(resume.name) == resume.read_bytes() == b"resume"
+        assert archive.getinfo(notes.name).compress_type == zipfile.ZIP_DEFLATED
+    original_zip = first.read_bytes()
+
+    key(win, "ctrl+5")
+    ctl("select", str(folder))
+    key(win, "Right")
+    wait_for(lambda: any(item["path"] == str(folder / "link") for item in rows()), "Expand Zip source")
+    ctl("select", str(folder), str(folder / "link"), str(notes))
+    zip_from_menu(notes)
+    second = root / "Archive (2).zip"
+    wait_for(lambda: status()["notice"] == f"Created {second.name}", "Zip a folder without overwriting the first archive")
+    with zipfile.ZipFile(second) as archive:
+        assert sorted(archive.namelist()) == sorted(["Folder/", "Folder/.inside", "Folder/Empty/", "Folder/link", notes.name])
+        assert archive.read("Folder/.inside") == hidden.read_bytes()
+        assert stat.S_ISLNK(archive.getinfo("Folder/link").external_attr >> 16)
+        assert archive.read("Folder/link") == b".inside"
+    assert first.read_bytes() == original_zip
+
+    os.mkfifo(folder / "pipe")
+    ctl("select", str(folder), str(notes))
+    zip_from_menu(notes)
+    wait_for(lambda: "pipe cannot be added" in (status()["notice"] or ""), "Zip reports an unsupported file")
+    assert not (root / "Archive (3).zip").exists() and not list(root.glob(".dirlane-*"))
     ctl("quit")
     assert app.wait(timeout=5) == 0
 
@@ -648,6 +705,7 @@ def main():
             test_windows_and_trash(home)
             test_picker(home)
             test_portal(home)
+            test_zip(fixture / "zip files")
             layout_state = fixture / "listing-state"
             layout_state.mkdir()
             os.environ["XDG_STATE_HOME"] = str(layout_state)

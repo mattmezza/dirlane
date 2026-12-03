@@ -16,7 +16,7 @@ typedef enum { DETAILS, ICONS, COMPACT, SEQUENCE, TREE, VIEW_COUNT } View;
 typedef enum { NAME, SIZE, TYPE, MODIFIED, CREATED, PERMISSIONS, OWNER, COLUMN_COUNT } Column;
 typedef enum { BROWSE, OPEN_FILE, OPEN_FOLDER, SAVE_FILE, EXTRACT_FOLDER } Mode;
 typedef enum { NORMAL, LOCATION, SEARCH, RENAME, NEW_FOLDER, FAVORITE_NAME, SAVE_NAME, BULK_EDIT } Field;
-typedef enum { COPY, MOVE, REMOVE, RESTORE, EXTRACT, BULK_RENAME, PURGE } Operation;
+typedef enum { COPY, MOVE, REMOVE, RESTORE, EXTRACT, BULK_RENAME, PURGE, ZIP } Operation;
 typedef enum {
     SAVE_VIEW, SAVE_SORT, SAVE_HIDDEN, SAVE_PARENT, SAVE_THUMBS, SAVE_ZOOM, SAVE_WIDTH,
     SAVE_SIDEBAR, SAVE_SIDEBAR_WIDTH, SAVE_INSPECTOR_WIDTH, SAVE_INSPECTOR, SAVE_AUTO_INSPECTOR
@@ -219,6 +219,7 @@ void app_accept(App *);
 void app_quit(App *, int);
 void app_extract_to(App *);
 void app_archive(App *, const char *, GPtrArray *);
+void app_zip(App *);
 void app_restore(App *, GPtrArray *);
 void app_trash_confirm(App *, gboolean);
 void app_trash_delete(App *);

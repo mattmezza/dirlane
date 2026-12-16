@@ -26,6 +26,7 @@ static cui_size measure(void *user, cui_str text, float size, cui_text_style sty
 gboolean renderer_init(Renderer *r, const Settings *s, const cui_color *colors)
 {
     memcpy(r->colors, colors, sizeof r->colors);
+    r->scale = 1;
     PangoContext *context = pango_font_map_create_context(pango_cairo_font_map_get_default());
     pango_context_set_round_glyph_positions(context, TRUE);
     r->layout = pango_layout_new(context);
@@ -37,6 +38,17 @@ gboolean renderer_init(Renderer *r, const Settings *s, const cui_color *colors)
     r->cui = cui_create((cui_config){.width = s->width, .height = s->height, .max_elements = 12000,
                        .frame_bytes = 2 * 1024 * 1024, .measure_styled = measure, .measure_user = r});
     return r->cui != NULL;
+}
+
+void renderer_set_scale(Renderer *r, double scale)
+{
+    if (r->scale == scale) return;
+    r->scale = scale;
+    PangoMatrix matrix = PANGO_MATRIX_INIT;
+    pango_matrix_scale(&matrix, scale, scale);
+    pango_context_set_matrix(pango_layout_get_context(r->layout), &matrix);
+    pango_layout_context_changed(r->layout);
+    g_hash_table_remove_all(r->images);
 }
 
 void renderer_clear(Renderer *r)
@@ -105,7 +117,8 @@ static cui_bitmap icon_bitmap(Renderer *r, int icon, float size)
         cui_icon_set_limits(state, (cui_icon_limits){.max_versions = 128, .max_cache_bytes = 8 * 1024 * 1024});
         cui_icon_set_data(state, cui_string(icon_svg[icon]));
     }
-    if (cui_icon_prepare(state, size, size, cui_icon_identity()) != CUI_ICON_OK) return (cui_bitmap){0};
+    float pixels = ceil(size * r->scale);
+    if (cui_icon_prepare(state, pixels, pixels, cui_icon_identity()) != CUI_ICON_OK) return (cui_bitmap){0};
     return cui_icon_state_bitmap(state);
 }
 
@@ -210,6 +223,7 @@ void renderer_drag_card(Renderer *r, cairo_surface_t *target, const char *name, 
                         cui_color tint, cui_bitmap thumbnail, guint count, gboolean copy)
 {
     cairo_t *cr = cairo_create(target);
+    cairo_scale(cr, r->scale, r->scale);
     source(cr, r->colors[BG]);
     cairo_paint(cr);
     for (int i = MIN(DRAG_STACK_DEPTH,count-1); i >= 0; --i) {
@@ -228,10 +242,8 @@ void renderer_drag_card(Renderer *r, cairo_surface_t *target, const char *name, 
             .bitmap = {.bitmap = thumbnail, .opacity = .72}});
     } else {
         cui_bitmap bitmap = icon_bitmap(r, icon, 28);
-        if (bitmap.pixels) {
-            source(cr, tint);
-            cairo_mask_surface(cr, pixels(r, bitmap, TRUE), 11, 11);
-        }
+        draw_image(r, cr, &(cui_draw_command){.bounds = {11, 11, 28, 28},
+            .bitmap = {.bitmap = bitmap, .custom_tint = TRUE, .tint = tint}});
     }
     int label_width = 156;
     if (count > 1) {
@@ -250,10 +262,8 @@ void renderer_drag_card(Renderer *r, cairo_surface_t *target, const char *name, 
     card_text(r, cr, short_name, 50, 16, 13, r->colors[MUTED], FALSE);
     cui_color action_color = r->colors[copy ? ACCENT : TEXT];
     cui_bitmap action_icon = icon_bitmap(r, copy ? I_DOCUMENT_DUPLICATE : I_ARROW_DOWN_TRAY, 14);
-    if (action_icon.pixels) {
-        source(cr, action_color);
-        cairo_mask_surface(cr, pixels(r, action_icon, TRUE), 50, 27);
-    }
+    draw_image(r, cr, &(cui_draw_command){.bounds = {50, 27, 14, 14},
+        .bitmap = {.bitmap = action_icon, .custom_tint = TRUE, .tint = action_color}});
     card_text(r, cr, copy ? "Copy" : "Move", 69, 34, 11, action_color, TRUE);
     cairo_destroy(cr);
     cairo_surface_flush(target);
@@ -262,6 +272,7 @@ void renderer_drag_card(Renderer *r, cairo_surface_t *target, const char *name, 
 void renderer_draw(Renderer *r, cairo_surface_t *target, cui_draw_list list)
 {
     cairo_t *cr = cairo_create(target);
+    cairo_scale(cr, r->scale, r->scale);
     source(cr, r->colors[BG]);
     cairo_paint(cr);
     unsigned clips = 0;

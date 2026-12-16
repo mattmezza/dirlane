@@ -1456,6 +1456,12 @@ void ui_free(Ui *u)
     g_free(u->drop_hover); g_free(u->spring_path); g_free(u);
 }
 
+void ui_set_scale(Ui *u, double scale)
+{
+    renderer_set_scale(&u->r,scale);
+    ui_leave(u);
+}
+
 static void panels(Ui *u, int bottom)
 {
     App *a=u->app;

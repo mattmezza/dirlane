@@ -251,7 +251,6 @@ gboolean bulk_validate(App *);
 void bulk_apply(App *);
 
 int host_run(App *, gboolean);
-void host_theme(Host *, Settings *);
 void host_copy(Host *, const GPtrArray *, gboolean, gboolean);
 void host_paste(Host *);
 void host_text_paste(Host *);

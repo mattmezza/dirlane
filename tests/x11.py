@@ -633,6 +633,46 @@ def test_listing_and_drag(home):
     assert a.wait(timeout=5) == 0
 
 
+def test_dpi(root):
+    source = root / "dpi-test"
+    folder = source / "Folder"
+    folder.mkdir(parents=True)
+    file = source / "file.txt"
+    file.write_text("scaled drag")
+    config = root / "dpi.ini"
+    config.write_text("[window]\nwidth=500\nheight=360\nsidebar=false\nauto-inspector=false\n")
+
+    run("xrdb", "-nocpp", "-merge", input=b"Xft.dpi: 192\n")
+    app = start(BIN, "--config", config, source)
+    win = window("Dirlane")
+    geometry = run("xdotool", "getwindowgeometry", "--shell", win).decode()
+    assert "WIDTH=1000\n" in geometry and "HEIGHT=720\n" in geometry, geometry
+    wait_for(lambda: status()["location"] == str(source), "HiDPI window loaded")
+    click(win, 90, 264)
+    wait_for(lambda: status()["selected"] == [str(file)], "Select a file at 200%")
+
+    run("xdotool", "mousemove", "--window", win, "90", "264", "mousedown", "1",
+        "mousemove", "--window", win, "90", "204")
+    ghost = window("Dirlane drag preview")
+    geometry = run("xdotool", "getwindowgeometry", "--shell", ghost).decode()
+    assert "WIDTH=440\n" in geometry and "HEIGHT=100\n" in geometry, geometry
+    run("xdotool", "mouseup", "1")
+    wait_file(folder / file.name)
+
+    run("xrdb", "-nocpp", "-merge", input=b"Xft.dpi: 144\n")
+    wait_for(lambda: b"690 by 488" in run("xprop", "-id", win, "WM_NORMAL_HINTS"),
+             "Refresh the minimum size at 150% while the window is open")
+    click(win, 68, 153)
+    wait_for(lambda: status()["selected"] == [str(folder)], "Select a folder at 150%")
+
+    run("xrdb", "-nocpp", "-merge", input=b"Xft.dpi: invalid\n")
+    wait_for(lambda: b"460 by 325" in run("xprop", "-id", win, "WM_NORMAL_HINTS"),
+             "Fall back to the X server DPI for an invalid resource")
+    ctl("quit")
+    assert app.wait(timeout=5) == 0
+    run("xrdb", "-remove")
+
+
 def test_picker(home):
     proc = start(BIN, "pick", "--title", "Approval upload", "--from", home, "--glob", "*.txt", stdout=sp.PIPE)
     win = window("Approval upload")
@@ -711,6 +751,7 @@ def main():
             os.environ["XDG_STATE_HOME"] = str(layout_state)
             test_sequence_widths(home)
             test_listing_and_drag(home)
+            test_dpi(fixture)
         finally:
             for process in reversed(PROCESSES):
                 if process.poll() is None:
@@ -720,7 +761,7 @@ def main():
                     except sp.TimeoutExpired:
                         process.kill()
                         process.wait()
-    print("Dirlane X11, file operations, CLI picker, and portal checks passed.")
+    print("Dirlane X11, DPI scaling, file operations, CLI picker, and portal checks passed.")
 
 
 if __name__ == "__main__":

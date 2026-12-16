@@ -13,6 +13,7 @@
 #include <cairo-xlib.h>
 #include <fontconfig/fontconfig.h>
 #include <glib-unix.h>
+#include <math.h>
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
@@ -28,7 +29,7 @@ enum {
     WM_PROTOCOLS, WM_DELETE, NET_NAME, NET_TYPE, NET_DIALOG, NET_STATE, NET_MODAL, NET_ACTIVE,
     CLIPBOARD, UTF8, TARGETS, TEXT_PLAIN, URI, GNOME, INCR, CLIP_DATA, XDND_DATA,
     AWARE, ENTER, POSITION, STATUS, LEAVE, DROP, FINISHED, XDND_SELECTION, XDND_TYPE_LIST,
-    COPY_ACTION, MOVE_ACTION, XDND_PROXY, DIRLANE_WINDOW, ATOM_COUNT
+    COPY_ACTION, MOVE_ACTION, XDND_PROXY, DIRLANE_WINDOW, MANAGER, XSETTINGS_SETTINGS, ATOM_COUNT
 };
 static const char *const atom_names[] = {
     "WM_PROTOCOLS", "WM_DELETE_WINDOW", "_NET_WM_NAME", "_NET_WM_WINDOW_TYPE", "_NET_WM_WINDOW_TYPE_DIALOG",
@@ -36,7 +37,7 @@ static const char *const atom_names[] = {
     "TARGETS", "text/plain;charset=utf-8", "text/uri-list", "x-special/gnome-copied-files",
     "INCR", "_DIRLANE_CLIPBOARD", "_DIRLANE_DROP", "XdndAware", "XdndEnter", "XdndPosition",
     "XdndStatus", "XdndLeave", "XdndDrop", "XdndFinished", "XdndSelection", "XdndTypeList",
-    "XdndActionCopy", "XdndActionMove", "XdndProxy", "_DIRLANE_WINDOW",
+    "XdndActionCopy", "XdndActionMove", "XdndProxy", "_DIRLANE_WINDOW", "MANAGER", "_XSETTINGS_SETTINGS",
 };
 
 typedef struct {
@@ -69,8 +70,12 @@ struct Host {
     App *app;
     Display *dpy;
     Window root, window, parent, drag_target, drag_peer, drag_preview, drop_source;
+    Window settings_window;
     Pixmap drag_cards[2];
     int screen, width, height, cursor;
+    int preview_width, preview_height;
+    double scale;
+    Atom settings_selection;
     Atom a[ATOM_COUNT];
     Cursor cursors[3];
     Cursor grabbing;
@@ -127,20 +132,22 @@ static int resource_size(const char *value, int def, int max)
     return end&&!*end&&n>=0&&n<=max?(int)n:def;
 }
 
-void host_theme(Host *h, Settings *s)
+static XrmDatabase resources(Host *h)
 {
-    char *resources=NULL;
     Atom type;
     int format;
     unsigned long length, tail;
     unsigned char *bytes=NULL;
+    XrmDatabase db=NULL;
     if (XGetWindowProperty(h->dpy,h->root,XA_RESOURCE_MANAGER,0,524288,False,XA_STRING,
-                           &type,&format,&length,&tail,&bytes)==Success&&format==8&&bytes)
-        resources=g_strndup((char *)bytes,length);
+                           &type,&format,&length,&tail,&bytes)==Success&&format==8&&bytes&&!tail)
+        db=XrmGetStringDatabase((const char *)bytes);
     if (bytes) XFree(bytes);
-    XrmInitialize();
-    XrmDatabase db=resources?XrmGetStringDatabase(resources):NULL;
-    g_free(resources);
+    return db;
+}
+
+static void host_theme(XrmDatabase db, Settings *s)
+{
     static const char *const inherited[]={"mwm.normbg",NULL,NULL,"mwm.normfg","mwm.normborder",NULL,
                                            "mwm.selbg","mwm.selfg","mwm.urgbg"};
     for (int i=0;i<COLOR_COUNT;++i) {
@@ -160,7 +167,109 @@ void host_theme(Host *h, Settings *s)
         if (!value) value=resource(db,"mwm.segradius");
         s->radius=resource_size(value,s->radius,30);
     }
-    if (db) XrmDestroyDatabase(db);
+}
+
+static guint32 settings_word(const unsigned char *data, gboolean little)
+{
+    guint32 value;
+    memcpy(&value,data,sizeof value);
+    return little?GUINT32_FROM_LE(value):GUINT32_FROM_BE(value);
+}
+
+static double parse_settings_dpi(const unsigned char *data, gsize size)
+{
+    if (size<12 || (data[0]!=LSBFirst && data[0]!=MSBFirst)) return 0;
+    gboolean little=data[0]==LSBFirst;
+    guint32 count=settings_word(data+8,little);
+    gsize offset=12;
+    for (guint32 i=0;i<count;++i) {
+        if (size-offset<4) break;
+        const unsigned char *header=data+offset;
+        guint length=little?header[2]+256u*header[3]:256u*header[2]+header[3];
+        const unsigned char *name=header+4;
+        /* Each name is padded to four bytes and followed by a change serial. */
+        gsize value_at=offset+4+((length+3)&~3u)+4;
+        if (value_at>size || size-value_at<4) break;
+        switch (header[0]) {
+        case 0:
+            if (length==sizeof "Xft/DPI"-1 && !memcmp(name,"Xft/DPI",length))
+                return (gint32)settings_word(data+value_at,little)/1024.0;
+            offset=value_at+4;
+            break;
+        case 1: {
+            guint32 bytes=settings_word(data+value_at,little);
+            if (bytes>size-value_at-4) return 0;
+            offset=value_at+4+(((gsize)bytes+3)&~(gsize)3);
+            if (offset>size) return 0;
+            break;
+        }
+        case 2:
+            if (size-value_at<8) return 0;
+            offset=value_at+8;
+            break;
+        default: return 0;
+        }
+    }
+    return 0;
+}
+
+static double settings_dpi(Host *h)
+{
+    if (!h->settings_window) return 0;
+    Atom type, property=h->a[XSETTINGS_SETTINGS];
+    int format;
+    unsigned long length, tail;
+    unsigned char *bytes=NULL;
+    double dpi=0;
+    if (XGetWindowProperty(h->dpy,h->settings_window,property,0,65536,False,property,
+                           &type,&format,&length,&tail,&bytes)==Success&&format==8&&bytes&&!tail)
+        dpi=parse_settings_dpi(bytes,length);
+    if (bytes) XFree(bytes);
+    return dpi;
+}
+
+static void watch_settings(Host *h)
+{
+    XGrabServer(h->dpy);
+    Window owner=XGetSelectionOwner(h->dpy,h->settings_selection);
+    if (owner && owner!=h->settings_window)
+        XSelectInput(h->dpy,owner,StructureNotifyMask|PropertyChangeMask);
+    h->settings_window=owner;
+    XUngrabServer(h->dpy);
+}
+
+static gboolean valid_dpi(double dpi)
+{
+    return dpi>=48 && dpi<=768;
+}
+
+static double display_scale(Host *h, XrmDatabase db)
+{
+    double dpi=settings_dpi(h);
+    if (!valid_dpi(dpi)) {
+        const char *value=resource(db,"Xft.dpi");
+        if (value) {
+            char *end;
+            dpi=g_ascii_strtod(value,&end);
+            while (g_ascii_isspace(*end)) ++end;
+            if (*end) dpi=0;
+        }
+    }
+    if (!valid_dpi(dpi)) {
+        int mm=DisplayHeightMM(h->dpy,h->screen);
+        dpi=mm>0?round(DisplayHeight(h->dpy,h->screen)*25.4/mm):0;
+    }
+    return valid_dpi(dpi)?dpi/96:1;
+}
+
+static int physical(Host *h, int logical)
+{
+    return lround(logical*h->scale);
+}
+
+static int logical(Host *h, int pixels)
+{
+    return floor(pixels/h->scale);
 }
 
 static cui_color parse_color(Host *h, const char *value, int color)
@@ -517,9 +626,8 @@ static int preview_offset(int at, int size, int extent, int gap)
 
 static void preview_position(Host *h, int xr, int yr, int *x, int *y)
 {
-    int extra=MIN(DRAG_STACK_DEPTH,h->drag_paths->len-1)*DRAG_STACK_OFFSET;
-    *x=preview_offset(xr,DRAG_CARD_WIDTH+extra,DisplayWidth(h->dpy,h->screen),16);
-    *y=preview_offset(yr,DRAG_CARD_HEIGHT+extra,DisplayHeight(h->dpy,h->screen),18);
+    *x=preview_offset(xr,h->preview_width,DisplayWidth(h->dpy,h->screen),physical(h,16));
+    *y=preview_offset(yr,h->preview_height,DisplayHeight(h->dpy,h->screen),physical(h,18));
 }
 
 static void preview_action(Host *h)
@@ -570,14 +678,23 @@ static void drag_motion(Host *h, int xr, int yr, unsigned state)
         int x,y;
         Window child;
         if (XTranslateCoordinates(h->dpy,h->root,h->window,xr,yr,&x,&y,&child))
-            ui_drop_motion(h->app->ui,x,y,h->drag_paths);
+            ui_drop_motion(h->app->ui,logical(h,x),logical(h,y),h->drag_paths);
     } else drag_position(h,FALSE);
+}
+
+static XRectangle preview_rect(Host *h, int x, int y, int w, int height)
+{
+    int left=physical(h,x), top=physical(h,y);
+    return (XRectangle){left,top,physical(h,x+w)-left,physical(h,y+height)-top};
 }
 
 static void preview_create(Host *h, const Entry *entry, guint count, int x, int y, gboolean copy)
 {
     int layers=MIN(DRAG_STACK_DEPTH,count-1);
-    int w=DRAG_CARD_WIDTH+layers*DRAG_STACK_OFFSET,hgt=DRAG_CARD_HEIGHT+layers*DRAG_STACK_OFFSET;
+    int w=physical(h,DRAG_CARD_WIDTH+layers*DRAG_STACK_OFFSET);
+    int hgt=physical(h,DRAG_CARD_HEIGHT+layers*DRAG_STACK_OFFSET);
+    h->preview_width=w;
+    h->preview_height=hgt;
     Visual *visual=DefaultVisual(h->dpy,h->screen);
     int depth=DefaultDepth(h->dpy,h->screen);
     for (int i=0;i<2;++i) {
@@ -599,9 +716,9 @@ static void preview_create(Host *h, const Entry *entry, guint count, int x, int 
         int n=0;
         for (int i=0;i<=layers;++i) {
             int pos=i*DRAG_STACK_OFFSET;
-            cards[n++]=(XRectangle){pos+5,pos,DRAG_CARD_WIDTH-10,DRAG_CARD_HEIGHT};
-            cards[n++]=(XRectangle){pos+2,pos+2,DRAG_CARD_WIDTH-4,DRAG_CARD_HEIGHT-4};
-            cards[n++]=(XRectangle){pos,pos+5,DRAG_CARD_WIDTH,DRAG_CARD_HEIGHT-10};
+            cards[n++]=preview_rect(h,pos+5,pos,DRAG_CARD_WIDTH-10,DRAG_CARD_HEIGHT);
+            cards[n++]=preview_rect(h,pos+2,pos+2,DRAG_CARD_WIDTH-4,DRAG_CARD_HEIGHT-4);
+            cards[n++]=preview_rect(h,pos,pos+5,DRAG_CARD_WIDTH,DRAG_CARD_HEIGHT-10);
         }
         XShapeCombineRectangles(h->dpy,h->drag_preview,ShapeBounding,0,0,cards,n,ShapeSet,Unsorted);
         if (major>1 || (major==1 && minor>=1))
@@ -634,7 +751,7 @@ void host_drag(Host *h, const GPtrArray *paths, const Entry *entry, int x, int y
     XGrabKeyboard(h->dpy,h->window,False,GrabModeAsync,GrabModeAsync,h->time);
     int xr,yr;
     Window child;
-    XTranslateCoordinates(h->dpy,h->window,h->root,x,y,&xr,&yr,&child);
+    XTranslateCoordinates(h->dpy,h->window,h->root,physical(h,x),physical(h,y),&xr,&yr,&child);
     preview_create(h,entry,paths->len,xr,yr,drag_copy_modifier(state));
 }
 
@@ -679,7 +796,7 @@ static void drag_release(Host *h, XButtonEvent *event)
     drag_motion(h,event->x_root,event->y_root,event->state);
     h->drag_release_time=event->time;
     if (h->drag_target==h->window) {
-        g_autofree char *dest=ui_drop_target(h->app->ui,event->x,event->y);
+        g_autofree char *dest=ui_drop_target(h->app->ui,logical(h,event->x),logical(h,event->y));
         GPtrArray *paths=g_ptr_array_new_with_free_func(g_free);
         for (guint i=0;i<h->drag_paths->len;++i)
             g_ptr_array_add(paths,g_strdup(h->drag_paths->pdata[i]));
@@ -748,15 +865,16 @@ static void client_event(Host *h, XClientMessageEvent *e)
             Window child;
             XTranslateCoordinates(h->dpy,h->root,h->window,x,y,&h->drop_x,&h->drop_y,&child);
             if (h->app->dirty) redraw(h);
-            if (h->drop_ok) ui_drop_motion(h->app->ui,h->drop_x,h->drop_y,NULL);
-            g_autofree char *dest=h->drop_ok?ui_drop_target(h->app->ui,h->drop_x,h->drop_y):NULL;
+            int lx=logical(h,h->drop_x), ly=logical(h,h->drop_y);
+            if (h->drop_ok) ui_drop_motion(h->app->ui,lx,ly,NULL);
+            g_autofree char *dest=h->drop_ok?ui_drop_target(h->app->ui,lx,ly):NULL;
             gboolean ok=dest!=NULL;
             h->drop_move=(Atom)e->data.l[4]==h->a[MOVE_ACTION] && g_strcmp0(dest,UI_DROP_FAVORITES);
             send_client(h,h->drop_source,h->a[STATUS],ok?3:2,0,0,
                         ok?h->a[h->drop_move?MOVE_ACTION:COPY_ACTION]:None);
         } else if (type==h->a[DROP] && !h->drop_to) {
             if (h->app->dirty) redraw(h);
-            h->drop_to=h->drop_ok?ui_drop_target(h->app->ui,h->drop_x,h->drop_y):NULL;
+            h->drop_to=h->drop_ok?ui_drop_target(h->app->ui,logical(h,h->drop_x),logical(h,h->drop_y)):NULL;
             ui_drop_leave(h->app->ui);
             if (h->drop_to) {
                 h->drop_expires=g_get_monotonic_time()+5000000;
@@ -823,7 +941,7 @@ static void redraw(Host *h)
 {
     if (!h->mapped||h->app->quitting) return;
     h->app->dirty=FALSE;
-    ui_draw(h->app->ui,h->back,h->width,h->height);
+    ui_draw(h->app->ui,h->back,ceil(h->width/h->scale),ceil(h->height/h->scale));
     cairo_t *cr=cairo_create(h->window_surface);
     cairo_set_source_surface(cr,h->back,0,0);
     cairo_set_operator(cr,CAIRO_OPERATOR_SOURCE);
@@ -838,14 +956,42 @@ static void redraw(Host *h)
     }
 }
 
+static XSizeHints window_size_hints(Host *h)
+{
+    return (XSizeHints){.flags=PMinSize,
+        .min_width=MIN(physical(h,460),DisplayWidth(h->dpy,h->screen)),
+        .min_height=MIN(physical(h,325),DisplayHeight(h->dpy,h->screen))};
+}
+
+static void refresh_scale(Host *h)
+{
+    XrmDatabase db=resources(h);
+    double scale=display_scale(h,db);
+    if (db) XrmDestroyDatabase(db);
+    if (scale==h->scale) return;
+    h->scale=scale;
+    ui_set_scale(h->app->ui,scale);
+    ui_drop_leave(h->app->ui);
+    XSizeHints size=window_size_hints(h);
+    XSetWMNormalHints(h->dpy,h->window,&size);
+    if (h->width<size.min_width || h->height<size.min_height)
+        XResizeWindow(h->dpy,h->window,MAX(h->width,size.min_width),MAX(h->height,size.min_height));
+}
+
 static void event(Host *h, XEvent *e)
 {
     switch (e->type) {
     case Expose: if (!e->xexpose.count) h->app->dirty=TRUE; break;
-    case MapNotify: h->mapped=TRUE; h->app->dirty=TRUE; break;
+    case MapNotify:
+        if (e->xmap.window==h->window) {h->mapped=TRUE; h->app->dirty=TRUE;}
+        break;
     case ConfigureNotify:
-        if (e->xconfigure.width!=h->width||e->xconfigure.height!=h->height)
+        if (e->xconfigure.window==h->window &&
+            (e->xconfigure.width!=h->width||e->xconfigure.height!=h->height))
             resize(h,e->xconfigure.width,e->xconfigure.height);
+        break;
+    case DestroyNotify:
+        if (e->xdestroywindow.window==h->settings_window) {watch_settings(h);refresh_scale(h);}
         break;
     case FocusIn: if (h->ic) XSetICFocus(h->ic); break;
     case FocusOut: if (h->ic) XUnsetICFocus(h->ic); break;
@@ -867,12 +1013,12 @@ static void event(Host *h, XEvent *e)
         if (h->app->dirty) redraw(h);
         if (e->type==ButtonRelease&&b->button==Button1&&h->drag_data&&!h->drag_release_time)
             drag_release(h,b);
-        else ui_pointer(h->app->ui,b->x,b->y,b->button,e->type==ButtonPress,b->state,b->time);
+        else ui_pointer(h->app->ui,logical(h,b->x),logical(h,b->y),b->button,e->type==ButtonPress,b->state,b->time);
         break;
     }
     case MotionNotify:
         h->time=e->xmotion.time;
-        ui_motion(h->app->ui,e->xmotion.x,e->xmotion.y,e->xmotion.state);
+        ui_motion(h->app->ui,logical(h,e->xmotion.x),logical(h,e->xmotion.y),e->xmotion.state);
         if (h->drag_data&&!h->drag_release_time) drag_motion(h,e->xmotion.x_root,e->xmotion.y_root,e->xmotion.state);
         break;
     case EnterNotify: h->inside=TRUE; break;
@@ -882,8 +1028,19 @@ static void event(Host *h, XEvent *e)
         if (e->xselectionclear.selection==h->a[XDND_SELECTION]) host_drag_cancel(h);
         break;
     case SelectionNotify: selection_received(h,&e->xselection); break;
-    case PropertyNotify: property_event(h,&e->xproperty); break;
-    case ClientMessage: client_event(h,&e->xclient); break;
+    case PropertyNotify:
+        if ((e->xproperty.window==h->root && e->xproperty.atom==XA_RESOURCE_MANAGER) ||
+            (e->xproperty.window==h->settings_window && e->xproperty.atom==h->a[XSETTINGS_SETTINGS]))
+            refresh_scale(h);
+        else property_event(h,&e->xproperty);
+        break;
+    case ClientMessage:
+        if (e->xclient.window==h->root && e->xclient.message_type==h->a[MANAGER] &&
+            e->xclient.format==32 && (Atom)e->xclient.data.l[1]==h->settings_selection) {
+            watch_settings(h);
+            refresh_scale(h);
+        } else if (e->xclient.window==h->window) client_event(h,&e->xclient);
+        break;
     }
 }
 
@@ -1003,7 +1160,7 @@ static void setup_properties(Host *h)
     XClassHint hint={"dirlane",a->pick.mode==BROWSE?"Dirlane":"DirlanePicker"};
     XSetClassHint(h->dpy,h->window,&hint);
     XSetWMProtocols(h->dpy,h->window,&h->a[WM_DELETE],1);
-    XSizeHints size={.flags=PMinSize,.min_width=460,.min_height=325};
+    XSizeHints size=window_size_hints(h);
     XSetWMNormalHints(h->dpy,h->window,&size);
     if (a->pick.mode!=BROWSE) {
         XChangeProperty(h->dpy,h->window,h->a[NET_TYPE],XA_ATOM,32,PropModeReplace,(unsigned char *)&h->a[NET_DIALOG],1);
@@ -1073,7 +1230,16 @@ int host_run(App *a, gboolean primary)
     h.screen=DefaultScreen(h.dpy);
     h.root=RootWindow(h.dpy,h.screen);
     XInternAtoms(h.dpy,(char **)atom_names,ATOM_COUNT,False,h.a);
-    host_theme(&h,&a->config);
+    XSelectInput(h.dpy,h.root,StructureNotifyMask|PropertyChangeMask);
+    char selection[32];
+    g_snprintf(selection,sizeof selection,"_XSETTINGS_S%d",h.screen);
+    h.settings_selection=XInternAtom(h.dpy,selection,False);
+    watch_settings(&h);
+    XrmInitialize();
+    XrmDatabase db=resources(&h);
+    host_theme(db,&a->config);
+    h.scale=display_scale(&h,db);
+    if (db) XrmDestroyDatabase(db);
     add_font("Geist-Regular.ttf");add_font("GeistMono-Regular.ttf");
     cui_color colors[COLOR_COUNT];
     for (int i=0;i<COLOR_COUNT;++i) colors[i]=parse_color(&h,a->config.colors[i],i);
@@ -1086,10 +1252,11 @@ int host_run(App *a, gboolean primary)
     }
     a->ui=ui_new(a,colors);
     if (!a->ui) {XCloseDisplay(h.dpy);a->host=NULL;return 2;}
+    ui_set_scale(a->ui,h.scale);
     h.outgoing=g_ptr_array_new_with_free_func(outgoing_free);
     bindings(&h);
-    h.width=MIN(a->config.width,DisplayWidth(h.dpy,h.screen));
-    h.height=MIN(a->config.height,DisplayHeight(h.dpy,h.screen));
+    h.width=MIN(physical(&h,a->config.width),DisplayWidth(h.dpy,h.screen));
+    h.height=MIN(physical(&h,a->config.height),DisplayHeight(h.dpy,h.screen));
     int x=MAX(0,(DisplayWidth(h.dpy,h.screen)-h.width)/2),y=MAX(0,(DisplayHeight(h.dpy,h.screen)-h.height)/2);
     h.window=XCreateSimpleWindow(h.dpy,h.root,x,y,h.width,h.height,0,0,BlackPixel(h.dpy,h.screen));
     long mask=ExposureMask|StructureNotifyMask|KeyPressMask|KeyReleaseMask|ButtonPressMask|ButtonReleaseMask|PointerMotionMask|

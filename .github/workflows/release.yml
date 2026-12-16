@@ -63,8 +63,8 @@ jobs:
           ARCH: ${{ matrix.arch }}
         run: |
           sudo apt-get update
-          sudo apt-get install -y xvfb xauth xdotool xclip x11-utils fontconfig fonts-dejavu-core dbus-x11
-          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24' \
+          sudo apt-get install -y xvfb xauth xdotool xclip x11-utils x11-xserver-utils fontconfig fonts-dejavu-core dbus-x11
+          dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -dpi 96 -noreset' \
             python3 tests/x11.py "dist/dirlane-linux-$ARCH"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

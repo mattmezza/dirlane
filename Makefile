@@ -50,7 +50,7 @@ install: $(BUILD)/dirlane
 	DIRLANE_DATADIR="$(DESTDIR)$(DATADIR)" DIRLANE_EXEC="$(BINDIR)/dirlane" sh tools/install-data.sh .
 
 check: all
-	dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24' python3 tests/x11.py "$(BUILD)/dirlane"
+	dbus-run-session -- xvfb-run -a -s '-screen 0 1280x800x24 -dpi 96 -noreset' python3 tests/x11.py "$(BUILD)/dirlane"
 
 release: export name := $(name)
 release:

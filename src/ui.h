@@ -14,12 +14,14 @@ typedef struct {
     cui_context *cui;
     PangoLayout *layout;
     PangoFontDescription *font, *mono;
+    double scale;
     cui_color colors[COLOR_COUNT];
     cui_icon_state icons[ICON_TOTAL];
     GHashTable *images;
 } Renderer;
 
 gboolean renderer_init(Renderer *, const Settings *, const cui_color *);
+void renderer_set_scale(Renderer *, double);
 void renderer_clear(Renderer *);
 void renderer_draw(Renderer *, cairo_surface_t *, cui_draw_list);
 float renderer_measure(Renderer *, const char *, float, gboolean);
@@ -31,6 +33,7 @@ void renderer_image(Renderer *, cui_id, const unsigned char *, int, int, int, in
 void renderer_drag_card(Renderer *, cairo_surface_t *, const char *, int, cui_color, cui_bitmap, guint, gboolean);
 Ui *ui_new(App *, const cui_color *);
 void ui_free(Ui *);
+void ui_set_scale(Ui *, double);
 void ui_draw(Ui *, cairo_surface_t *, int, int);
 gboolean ui_key(Ui *, unsigned long, unsigned, const char *, int);
 void ui_pointer(Ui *, int, int, unsigned, gboolean, unsigned, unsigned long);

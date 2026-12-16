@@ -28,6 +28,8 @@ For a user install from source, run `make clean install PREFIX="$HOME/.local"`. 
 
 Run `dirlane` or `dirlane ~/Downloads` to open a window. Repeat the command or press **Ctrl+N** to open another. Use `--reuse` to navigate an existing window. `dirlane --reveal ~/Downloads/report.pdf` selects the file in the window that handles commands. Add `--new-window` to reveal it separately.
 
+Dirlane scales its interface using the desktop's XSETTINGS DPI, the `Xft.dpi` X resource, or the X server's DPI, in that order. Open windows update when the desktop setting or X resource changes. Window sizes in `config.ini` use 96-DPI units, so `width=1120` opens at 2240 pixels on a 192-DPI display when space allows.
+
 Details view has configurable, resizable columns. Icons view shows image thumbnails. Compact view packs filenames into columns. Sequence opens selected folders in columns to the right. Drag a column's right edge to resize it. Dirlane remembers the width for that folder, including when you open it as the first column. Scroll vertically within each column, or use **Shift+wheel**, horizontal scrolling, or the bottom scrollbar to move across columns. Tree expands folders inline and uses the same metadata columns as Details. Expand with the disclosure arrow or the **Right** key. **Show parent folder** adds a `..` row at the top of the current folder. In Sequence and Tree it appears only at the root of the listing.
 
 Drag either sidebar divider to resize it. The inspector opens automatically for a single selection. Its Preview tab can open the file in View or let you choose another app. Right-click the inspector button or use **Automatic inspector** in the View menu to switch between automatic mode and manual control with **F4**.
@@ -99,7 +101,7 @@ The INI supplies the starting layout for every folder. Dirlane remembers each fo
 
 ## Develop and release
 
-Run `make check` with Xvfb, xdotool, xclip, D-Bus, and Python 3 installed. It exercises the X11 window, file operations, script picker, and FileChooser backend. The model and CUI renderer are separate from the X11 window and selection protocols so a Wayland host can reuse them.
+Run `make check` with Xvfb, xdotool, xclip, xrdb, xprop, D-Bus, and Python 3 installed. It exercises the X11 window, DPI scaling, file operations, script picker, and FileChooser backend. The model and CUI renderer are separate from the X11 window and selection protocols so a Wayland host can reuse them.
 
 `make release name=v0.3.1` creates a draft for the pushed commit and dispatches the release workflow. GitHub Actions builds and tests each static executable before attaching it, its checksum, the installer bundle, and the relinking materials, then publishes the release.
 
